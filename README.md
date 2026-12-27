@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/m0r1s/openclip/releases/latest/download/openclip.exe"><b>Download for Windows</b></a> · <a href="https://github.com/m0r1s/openclip/releases">All versions</a>
+  <a href="https://github.com/m0r1s/openclip/releases/latest/download/openclip.exe"><b>Download for Windows</b></a> · <a href="https://github.com/m0r1s/openclip/releases">All versions</a> · <a href="https://discord.com/invite/2fraBuhe3m">Discord</a>
 </p>
 
 <p align="center">
@@ -26,7 +26,7 @@
   </picture>
 </p>
 
-The whole program is one file of 1.4 MB. There is no installer and no account, and no clip gets uploaded. The last few seconds of your screen sit in memory until you press the key, and none of it is written to the disk before that, unless you choose the disk in the settings.
+The whole program is one file of 1.5 MB. There is no installer and no account, and no clip gets uploaded. The last few seconds of your screen sit in memory until you press the key, and none of it is written to the disk before that, unless you choose the disk in the settings.
 
 ## Getting started
 
@@ -43,7 +43,7 @@ You need 64-bit Windows 10 or 11 and a graphics card that can encode H.264.
 
 ### Library
 
-All your clips on one page, with search, favorites, sorting and a filter per game. MP4 and MKV clips from other programs open too. If you delete the wrong one, you can undo it.
+All your clips on one page, with search, favorites, sorting and a filter per game. MP4, MKV and MOV clips from other programs open too: choose their folder in the settings, and nothing gets moved. If you delete the wrong one, you can undo it.
 
 <img src="docs/readme/library.webp" alt="The library with clips from Rocket League, Minecraft, Counter-Strike 2, Rainbow Six Siege and the desktop">
 
@@ -91,7 +91,7 @@ If your clips fill the disk, set a "Storage limit". After each new clip, the old
 
 | | |
 |---|---|
-| Program | 1.4 MB |
+| Program | 1.5 MB |
 | RAM on a still screen, with an almost empty buffer | 3 MB |
 | Replay in memory (30 seconds, 1080p60, default quality) | 46 MB at most |
 | CPU with full-screen motion and sound at 1080p60 | 2.3 % of one core |
@@ -197,6 +197,8 @@ The program is `target\release\openclip.exe`.
 ## Helping out
 
 What helps most right now is a [report from another PC](https://github.com/m0r1s/openclip/issues/new?template=pc-report.yml), also when everything works. For a fault, there is a [form too](https://github.com/m0r1s/openclip/issues/new?template=bug.yml).
+
+For questions and ideas, or if you don't have a GitHub account, come to the [Discord](https://discord.com/invite/2fraBuhe3m).
 
 If you want to change the code, run `cargo test --release` before you open a pull request. If a change makes OpenClip bigger or slower, it needs a good reason and a measurement.
 
