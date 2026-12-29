@@ -44,8 +44,8 @@ pub fn done(what: usize) -> Option<PathBuf> {
 }
 
 /// The names of the two files while the recording runs.
-const DATA: &str = "openclip-film";
-const LIST: &str = "openclip-list";
+const DATA: &str = "reika-film";
+const LIST: &str = "reika-list";
 const MAGIC: &[u8; 8] = b"OCFILM1\0";
 /// Stop when the disk has less than this. The index and other programs need some space too.
 const RESERVE: u64 = 300 << 20;
@@ -664,7 +664,7 @@ impl Listed {
         if self.sound[0].sizes.is_empty() {
             return v;
         }
-        v.push((self.sound[0].clone(), "OpenClip"));
+        v.push((self.sound[0].clone(), "Reika"));
         if let Some(from) = self.parts {
             for (i, own) in self.sound[1..].iter().enumerate() {
                 // Before there were parts, all sound was sound of the game. Its samples lie in the file one time only.
@@ -709,7 +709,7 @@ impl Listed {
             bx(m, b"trak", |m| {
                 mp4::tkhd(m, 1, 0, ms, 0, self.size.0, self.size.1);
                 bx(m, b"mdia", |m| {
-                    mp4::mdhd_hdlr(m, self.fps * unit, (span as u32).wrapping_mul(unit), b"vide", "OpenClip");
+                    mp4::mdhd_hdlr(m, self.fps * unit, (span as u32).wrapping_mul(unit), b"vide", "Reika");
                     bx(m, b"minf", |m| {
                         bx(m, b"vmhd", |m| {
                             u32b(m, 1);
@@ -892,7 +892,7 @@ fn first_bad(f: &mut File, l: &[(u64, u32, bool)]) -> io::Result<Option<u64>> {
 /// The folders with recordings that are not complete are in this file, one in each line. The user can select another
 /// folder while a recording goes on, and a drive can be away.
 fn place() -> PathBuf {
-    crate::settings::Settings::path().with_file_name("openclip-recording.txt")
+    crate::settings::Settings::path().with_file_name("reika-recording.txt")
 }
 
 fn folders() -> Vec<PathBuf> {
@@ -996,7 +996,7 @@ mod tests {
     /// An index from before has the name: both new files get the next one. And each message gets its own recording.
     #[test]
     fn two_files_one_name() {
-        let d = std::env::temp_dir().join(format!("openclip pair {}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("reika pair {}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join(format!("Recording.{LIST}")), "old").unwrap();
         let ((f, a), (l, b)) = pair(&d, "Recording").unwrap();
@@ -1024,7 +1024,7 @@ mod tests {
     }
 
     /// Record a clip again, with a long still part in the middle, and with sound parts that come later.
-    /// `OPENCLIP_TEST_FILE` is the clip, `OPENCLIP_TEST_OUT` the folder for the results.
+    /// `REIKA_TEST_FILE` is the clip, `REIKA_TEST_OUT` the folder for the results.
     /// One picture as in a file: its length, then the data.
     fn picture(n: usize) -> Vec<u8> {
         let mut v = (n as u32).to_be_bytes().to_vec();
@@ -1035,7 +1035,7 @@ mod tests {
     /// A power cut can come at any moment: all sizes of the two files, and zeros for what was not on the disk yet.
     #[test]
     fn power_cuts() {
-        let dir = std::env::temp_dir().join(format!("openclip-power-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("reika-power-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let shared = Shared::new();
@@ -1106,11 +1106,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A file over 4 GB in `OPENCLIP_TEST_OUT`. The places of the samples need 64 bits.
+    /// A file over 4 GB in `REIKA_TEST_OUT`. The places of the samples need 64 bits.
     #[test]
     #[ignore]
     fn over_4_gb() {
-        let dir = PathBuf::from(std::env::var("OPENCLIP_TEST_OUT").unwrap());
+        let dir = PathBuf::from(std::env::var("REIKA_TEST_OUT").unwrap());
         let s = Setup { folder: dir, size: (64, 64), fps: 60, sps: vec![0x67, 0x64, 0, 42, 1], pps: vec![0x68, 1], info: None, audio: None };
         let mut w = Writer::new(s).unwrap();
         for i in 0..46 {
@@ -1121,11 +1121,11 @@ mod tests {
         println!("{}", finish(f, &d, &l, &dir, &Shared::new().name.lock().unwrap().clone(), true).unwrap().display());
     }
 
-    /// Complete what a killed program left in `OPENCLIP_TEST_OUT`.
+    /// Complete what a killed program left in `REIKA_TEST_OUT`.
     #[test]
     #[ignore]
     fn rescue_folder() {
-        let out = PathBuf::from(std::env::var("OPENCLIP_TEST_OUT").unwrap());
+        let out = PathBuf::from(std::env::var("REIKA_TEST_OUT").unwrap());
         let (saved, again) = rescue(&out, &Shared::new().name.lock().unwrap().clone());
         println!("{saved:?} {again}");
         assert!(!saved.is_empty() && !again);
@@ -1134,7 +1134,7 @@ mod tests {
     /// Everything that can go wrong around a recording, with invented data. No screen, no encoder.
     #[test]
     fn all_states() {
-        let dir = std::env::temp_dir().join(format!("openclip-film-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("reika-film-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let shared = Shared::new();
         let sh = AudioShared::new(60, Arc::new(std::sync::atomic::AtomicU32::new(100)));
@@ -1256,8 +1256,8 @@ mod tests {
     #[test]
     #[ignore]
     fn record_a_clip() {
-        let clip = PathBuf::from(std::env::var("OPENCLIP_TEST_FILE").unwrap());
-        let out = PathBuf::from(std::env::var("OPENCLIP_TEST_OUT").unwrap());
+        let clip = PathBuf::from(std::env::var("REIKA_TEST_FILE").unwrap());
+        let out = PathBuf::from(std::env::var("REIKA_TEST_OUT").unwrap());
         let crash = out.join("crash");
         std::fs::create_dir_all(&crash).unwrap();
         let (video, sound, stsd) = crate::cut::samples(&clip);

@@ -1,10 +1,10 @@
-//! The screens of this PC, and the choice of the screen that OpenClip records.
+//! The screens of this PC, and the choice of the screen that Reika records.
 
 use windows::core::PCWSTR;
 use windows::Win32::Devices::Display::*;
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowRect, IsIconic, IsWindow, IsWindowVisible, IsZoomed};
+use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetClientRect, GetWindowRect, IsIconic, IsWindow, IsWindowVisible, IsZoomed};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, PartialEq, Debug, Default)]
@@ -99,12 +99,12 @@ pub unsafe fn work_area(name: &str) -> (RECT, HMONITOR) {
     (info(m).monitorInfo.rcWork, m)
 }
 
-/// Windows that say nothing about where the user works: the desktop, the taskbar, and the popup and the menu of OpenClip.
+/// Windows that say nothing about where the user works: the desktop, the taskbar, and the popup and the menu of Reika.
 unsafe fn counts(h: HWND) -> bool {
     let mut b = [0u16; 64];
     let n = GetClassNameW(h, &mut b).max(0) as usize;
     let c = String::from_utf16_lossy(&b[..n]);
-    n > 0 && !["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "XamlExplorerHostIslandWindow", "MultitaskingViewFrame", "ForegroundStaging"].contains(&c.as_str()) && (!c.starts_with("openclip_") || c == "openclip_ui")
+    n > 0 && !["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "XamlExplorerHostIslandWindow", "MultitaskingViewFrame", "ForegroundStaging"].contains(&c.as_str()) && (!c.starts_with("reika_") || c == "reika_ui")
 }
 
 /// The window fills its screen as a game does. A maximized window does not count.
@@ -112,6 +112,20 @@ pub unsafe fn covers(h: HWND) -> bool {
     let mut r = RECT::default();
     let m = info(MonitorFromWindow(h, MONITOR_DEFAULTTOPRIMARY)).monitorInfo.rcMonitor;
     !IsZoomed(h).as_bool() && GetWindowRect(h, &mut r).is_ok() && r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom
+}
+
+/// The inside of a window on the Windows desktop, without its frame and title.
+pub unsafe fn inside(h: HWND) -> Option<RECT> {
+    let (mut r, mut p) = (RECT::default(), POINT::default());
+    if IsIconic(h).as_bool() || GetClientRect(h, &mut r).is_err() || !ClientToScreen(h, &mut p).as_bool() {
+        return None;
+    }
+    Some(RECT { left: p.x, top: p.y, right: p.x + r.right, bottom: p.y + r.bottom })
+}
+
+/// The screen of a window that the user can see.
+pub unsafe fn shown(h: HWND) -> Option<String> {
+    (!h.is_invalid() && IsWindow(h).as_bool() && IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool()).then(|| of(h))
 }
 
 /// The automatic choice: the screen with the active window. A game wins at once, and it keeps its screen
@@ -131,7 +145,7 @@ impl Follow {
     /// `sure` = the user is in this window for a second. Else the next look must see the same screen again.
     pub unsafe fn look(&mut self, front: isize, game: isize, sure: bool) -> String {
         let h = |v: isize| HWND(v as *mut _);
-        let g = (game != 0 && IsWindow(h(game)).as_bool() && IsWindowVisible(h(game)).as_bool() && !IsIconic(h(game)).as_bool()).then(|| of(h(game)));
+        let g = shown(h(game));
         let f = (front != 0 && counts(h(front)) && !IsIconic(h(front)).as_bool()).then(|| of(h(front)));
         self.choose(f, g, front == game, sure, Instant::now())
     }

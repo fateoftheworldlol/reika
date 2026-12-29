@@ -1,5 +1,5 @@
 //! The menu of the tray icon, in the look of the window. It is its own process
-//! (`openclip.exe --tray`) and ends when it closes. It sends the choice to the tray program.
+//! (`reika.exe --tray`) and ends when it closes. It sends the choice to the tray program.
 
 use crate::app::{self, autostart_is_on, set_autostart, WINDOW_CLASS, WM_APP_COMMAND, WM_APP_STATUS};
 use crate::gfx::*;
@@ -17,7 +17,7 @@ use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-const CLASS: PCWSTR = w!("openclip_tray");
+const CLASS: PCWSTR = w!("reika_tray");
 /// Room for the shadow.
 pub const PAD: f32 = 24.0;
 pub const W: f32 = 256.0;
@@ -68,7 +68,7 @@ impl Tray {
                 app::CMD_RECORD,
             ),
             (if paused { icons::PLAYER_PLAY } else { icons::PLAYER_PAUSE }, if paused { "Resume replay" } else { "Pause replay" }, "P".into(), app::CMD_PAUSE),
-            (icons::EXTERNAL_LINK, "Open OpenClip", "O".into(), app::CMD_SETTINGS),
+            (icons::EXTERNAL_LINK, "Open Reika", "O".into(), app::CMD_SETTINGS),
             (icons::FOLDER, "Clips folder", "F".into(), app::CMD_FOLDER),
             (icons::POWER, "Start with Windows", "W".into(), app::CMD_AUTOSTART),
             (icons::X, "Quit", "Q".into(), app::CMD_QUIT),
@@ -166,7 +166,7 @@ impl Win {
             app::CMD_SETTINGS => crate::ui::open_window(&["--ui".to_string()]),
             _ => {
                 let _ = AllowSetForegroundWindow(ASFW_ANY);
-                if let Ok(h) = FindWindowW(WINDOW_CLASS, w!("OpenClip")) {
+                if let Ok(h) = FindWindowW(WINDOW_CLASS, w!("Reika")) {
                     let _ = PostMessageW(h, WM_APP_COMMAND, WPARAM(cmd), LPARAM(0));
                 }
             }
@@ -243,7 +243,7 @@ pub fn run() {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let Ok(g) = Gfx::new() else { return };
-        let ask = |msg, what| FindWindowW(WINDOW_CLASS, w!("OpenClip")).map_or(0, |h| SendMessageW(h, msg, WPARAM(what), LPARAM(0)).0);
+        let ask = |msg, what| FindWindowW(WINDOW_CLASS, w!("Reika")).map_or(0, |h| SendMessageW(h, msg, WPARAM(what), LPARAM(0)).0);
         let (state, film) = (ask(WM_APP_STATUS, 0), ask(app::WM_APP_INFO, 5) as u32);
         let instance: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
         let class = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: instance, lpszClassName: CLASS, hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(), ..Default::default() };
@@ -259,7 +259,7 @@ pub fn run() {
         let x = (p.x - w / 2).min(a.right - w - d).max(a.left + d);
         let y = if p.y > (a.top + a.bottom) / 2 { p.y.min(a.bottom) - h - d } else { p.y.max(a.top) + d }.min(a.bottom - h - d).max(a.top + d);
         let pad = (PAD * scale) as i32;
-        let Ok(hwnd) = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW, CLASS, w!("OpenClip menu"), WS_POPUP, x - pad, y - pad, 10, 10, None, None, instance, None) else { return };
+        let Ok(hwnd) = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW, CLASS, w!("Reika menu"), WS_POPUP, x - pad, y - pad, 10, 10, None, None, instance, None) else { return };
         let logo = logo(&g, scale);
         let t = Tray { logo, state, film, autostart: autostart_is_on(), s: Settings::load(), at: None, mo: Motion::new(!crate::ui::animations()) };
         WIN = Box::into_raw(Box::new(Win { hwnd, g, t, scale, pos: POINT { x: x - pad, y: y - pad } }));

@@ -1,10 +1,12 @@
-//! OpenClip: a replay clipper. It records the screen in the background.
+//! Reika: a replay clipper. It records the screen in the background.
 //! A hotkey saves the last N seconds to an MP4 file.
 #![windows_subsystem = "windows"]
 
 mod app;
 mod dust;
 mod audio;
+mod auto;
+mod behind;
 mod capture;
 mod cut;
 mod discord;
@@ -14,6 +16,8 @@ mod games;
 mod gfx;
 mod h264;
 mod icons;
+mod killfeed;
+mod link;
 mod log;
 mod media;
 mod motion;
@@ -22,7 +26,9 @@ mod recorder;
 mod ring;
 mod screens;
 mod settings;
+mod setup;
 mod share;
+mod snow;
 mod sound;
 mod tidy;
 mod toast;
@@ -34,7 +40,7 @@ use encoder::RateControl;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
-/// Test mode for measurements: `openclip --test <seconds> [options]`.
+/// Test mode for measurements: `reika --test <seconds> [options]`.
 /// It records for that time, saves one clip, prints numbers and stops.
 fn test_mode(args: &[String]) {
     let d = settings::Settings::default();
@@ -56,6 +62,7 @@ fn test_mode(args: &[String]) {
         no_fill: false,
         no_direct: false,
         no_shader: false,
+        game: false,
     };
     let mut seconds = 10;
     // The length of the clip. 0 = the length of the buffer.
@@ -134,7 +141,9 @@ fn test_mode(args: &[String]) {
         shared.screen_nr.fetch_add(1, Ordering::Relaxed);
         std::thread::sleep(part);
     }
-    shared.save.store(if probe == 0 { save } else { 0 }, Ordering::Relaxed);
+    if probe == 0 {
+        shared.ask(recorder::Request::last(save));
+    }
     while probe == 0 && shared.saves_done.load(Ordering::Relaxed) == 0 {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
@@ -160,10 +169,24 @@ fn main() {
     let _ = START.set(std::time::Instant::now());
     let args: Vec<String> = std::env::args().skip(1).collect();
     let first = args.first().map_or("", |a| a);
+    let path = |i: usize| args.get(i).map(PathBuf::from);
+    // The installer and the uninstaller do not leave a log next to them.
+    if first == "--uninstall" {
+        return setup::leave();
+    }
+    if first == "--uninstall-from" && args.len() == 2 {
+        return setup::run(path(1).as_deref(), None);
+    }
+    if first == "--setup-shots" && args.len() == 2 {
+        return setup::shots(&PathBuf::from(&args[1]));
+    }
+    if (first.is_empty() || first == "--to") && app::exe().map_or(false, |e| setup::is_setup(&e)) {
+        return setup::run(None, path(1).as_deref());
+    }
     // Tests and the check of an update do not write to the log of the user.
     if !args.iter().any(|a| ["--test", "--is", "--shots"].contains(&a.as_str())) {
         log::open(match first {
-            "--ui" => "window",
+            "--ui" | "--open" => "window",
             "--toast" => "popup",
             "--tray" => "menu",
             "--update" => "update",
@@ -181,6 +204,14 @@ fn main() {
     } else if args.iter().any(|a| a == "--update") {
         discord::save_known();
         update::helper();
+    } else if first == "--open" {
+        // The shortcuts: the program in the background, and its window. One that runs already stays as it is.
+        if let Ok(exe) = app::exe() {
+            // Before both read the settings.
+            settings::Settings::adopt(&exe.with_file_name(""), &exe.with_file_name(""));
+            let _ = std::process::Command::new(exe).spawn();
+        }
+        ui::run(false);
     } else if args.iter().any(|a| a == "--ui") {
         ui::run(args.iter().any(|a| a == "--updated"));
     } else if args.first().map_or(false, |a| a == "--toast") {

@@ -31,17 +31,19 @@ jobs:
       - name: Check that the program needs no other files
         shell: bash
         run: |
-          if grep -aqi "vcruntime140" target/release/openclip.exe; then echo "needs vcruntime140.dll"; exit 1; fi
-          ls -l target/release/openclip.exe
+          if grep -aqi "vcruntime140" target/release/reika.exe; then echo "needs vcruntime140.dll"; exit 1; fi
+          ls -l target/release/reika.exe
       - name: Put the files together
         shell: bash
         run: |
           mkdir out
-          cp target/release/openclip.exe out/
-          { echo "OpenClip"; echo; cat LICENSE; echo; echo; echo "Font: Funnel Display"; echo; cat docs/funnel-display-license.txt; echo; echo; echo "Icons: Tabler Icons"; echo; cat docs/tabler-license.txt; } > out/licenses.txt
+          cp target/release/reika.exe out/
+          # The same file with this name is the installer.
+          cp target/release/reika.exe out/ReikaSetup.exe
+          { echo "Reika"; echo; cat LICENSE; echo; echo; echo "Font: Funnel Display"; echo; cat docs/funnel-display-license.txt; echo; echo; echo "Icons: Tabler Icons"; echo; cat docs/tabler-license.txt; } > out/licenses.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: openclip
+          name: reika
           path: out
 
   release:
@@ -54,11 +56,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          name: openclip
+          name: reika
           path: out
       - name: The tag and Cargo.toml have the same version
         run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" out/openclip.exe out/licenses.txt --verify-tag --title "OpenClip ${GITHUB_REF_NAME#v}" --notes-file "docs/releases/$GITHUB_REF_NAME.md"
+        run: gh release create "$GITHUB_REF_NAME" out/reika.exe out/ReikaSetup.exe out/licenses.txt --verify-tag --title "Reika ${GITHUB_REF_NAME#v}" --notes-file "docs/releases/$GITHUB_REF_NAME.md"

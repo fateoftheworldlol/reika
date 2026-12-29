@@ -69,6 +69,11 @@ unsafe fn attributes() -> Result<IMFAttributes> {
 
 /// The graphics card for the decoder, the scaler and the encoder.
 unsafe fn manager() -> Result<IMFDXGIDeviceManager> {
+    card().map(|c| c.1)
+}
+
+/// The same, with the device itself. The player uses it too.
+pub unsafe fn card() -> Result<(ID3D11Device, IMFDXGIDeviceManager)> {
     let mut device = None;
     D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT, Some(&[D3D_FEATURE_LEVEL_11_0]), D3D11_SDK_VERSION, Some(&mut device), None, None)?;
     let device = device.unwrap();
@@ -77,7 +82,7 @@ unsafe fn manager() -> Result<IMFDXGIDeviceManager> {
     MFCreateDXGIDeviceManager(&mut token, &mut m)?;
     let m = m.unwrap();
     m.ResetDevice(&device, token)?;
-    Ok(m)
+    Ok((device, m))
 }
 
 /// Encode the pictures from second `a` to `b` again, for the start of a cut: each one, in the same size and with
@@ -153,7 +158,7 @@ unsafe fn video(src: &Path, out: &Path, a: f64, b: f64, p: &Plan, gpu: Option<&I
         }
         let old = t.GetInputCurrentType(0)?;
         if !each && old.GetUINT32(&MF_MT_TRANSFER_FUNCTION).is_err() {
-            // The clip does not tell its brightness curve, like those of OpenClip. Windows would guess it wrong in
+            // The clip does not tell its brightness curve, like those of Reika. Windows would guess it wrong in
             // some sizes, and the picture becomes much brighter.
             let new = MFCreateMediaType()?;
             old.CopyAllItems(&new)?;
@@ -270,12 +275,12 @@ unsafe fn look(path: &Path) -> Result<(u32, u32, f64)> {
 pub unsafe fn small(src: &Path, a: f64, b: f64, how: &Sound, mb: u32, step: &dyn Fn(f32)) -> Result<(PathBuf, bool)> {
     // MB can mean 1 000 000 or 1 048 576 bytes. The smaller one is always right.
     let limit = mb as u64 * 1_000_000;
-    let all = std::env::temp_dir().join("OpenClip");
+    let all = std::env::temp_dir().join("Reika");
     std::fs::create_dir_all(&all)?;
     for f in std::fs::read_dir(&all)?.flatten() {
-        // Only the folders from here, and not those of another OpenClip that runs. Something else can have the same place.
+        // Only the folders from here, and not those of another Reika that runs. Something else can have the same place.
         let name = f.file_name();
-        let owner = name.to_str().and_then(|n| n.strip_prefix("copy-openclip-")?.strip_suffix(".dir")?.split_once('-')).filter(|x| x.1.parse::<u32>().is_ok());
+        let owner = name.to_str().and_then(|n| n.strip_prefix("copy-reika-")?.strip_suffix(".dir")?.split_once('-')).filter(|x| x.1.parse::<u32>().is_ok());
         let Some(pid) = owner.and_then(|x| x.0.parse::<u32>().ok()) else { continue };
         // A link can lead to files that are not from here.
         const LINK: u32 = 0x400;
@@ -343,7 +348,7 @@ unsafe fn small_in(dir: &Path, src: &Path, a: f64, b: f64, how: &Sound, limit: u
         };
         let mut gpu = manager().ok();
         #[cfg(test)]
-        if std::env::var("OPENCLIP_TEST_CPU").is_ok() {
+        if std::env::var("REIKA_TEST_CPU").is_ok() {
             gpu = None;
         }
         for _ in 0..4 {
@@ -393,16 +398,16 @@ mod tests {
         assert!(fits(600.0, 20) && fits(300.0, 10) && !fits(900.0, 10));
     }
 
-    /// Each file in OPENCLIP_TEST_FILES, with the limit OPENCLIP_TEST_MB. The results go to OPENCLIP_TEST_OUT.
+    /// Each file in REIKA_TEST_FILES, with the limit REIKA_TEST_MB. The results go to REIKA_TEST_OUT.
     #[test]
     #[ignore]
     fn small_files() {
         unsafe {
             let _ = windows::Win32::System::Ole::OleInitialize(None);
             MFStartup(MF_VERSION, MFSTARTUP_LITE).unwrap();
-            let mb: u32 = std::env::var("OPENCLIP_TEST_MB").map_or(20, |v| v.parse().unwrap());
-            let to = PathBuf::from(std::env::var("OPENCLIP_TEST_OUT").unwrap());
-            for (n, f) in std::env::var("OPENCLIP_TEST_FILES").unwrap().split(';').enumerate() {
+            let mb: u32 = std::env::var("REIKA_TEST_MB").map_or(20, |v| v.parse().unwrap());
+            let to = PathBuf::from(std::env::var("REIKA_TEST_OUT").unwrap());
+            for (n, f) in std::env::var("REIKA_TEST_FILES").unwrap().split(';').enumerate() {
                 let src = Path::new(f);
                 let len = seconds(src).unwrap();
                 for (k, (a, b)) in [(0.0, 1e9), (len * 0.31, len * 0.62)].into_iter().enumerate() {

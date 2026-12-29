@@ -1,5 +1,5 @@
 //! The popup in the screen corner: "Clip saved" and other short messages.
-//! It is its own process (`openclip.exe --toast <kind> [clip]`) and ends after some seconds.
+//! It is its own process (`reika.exe --toast <kind> [clip]`) and ends after some seconds.
 //! It only shows information. Mouse clicks go through it to the game, it never takes the focus,
 //! and Windows leaves it out of screen captures.
 
@@ -18,8 +18,8 @@ use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForSystem, MDT_EFFECTIVE
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// The recorder gives the name of its screen to the popup in this variable.
-pub const SCREEN: &str = "OPENCLIP_SCREEN";
-const CLASS: PCWSTR = w!("openclip_toast");
+pub const SCREEN: &str = "REIKA_SCREEN";
+const CLASS: PCWSTR = w!("reika_toast");
 /// Room for the shadow around the popup.
 pub const PAD: f32 = 24.0;
 pub const W: f32 = 264.0;
@@ -30,6 +30,8 @@ const SHOW_S: f32 = 4.0;
 pub enum Kind {
     Saved,
     Failed,
+    /// Only the game is recorded, and there was none.
+    NoGame,
     Hotkey,
     Ready,
     /// The recorder does not work.
@@ -64,7 +66,7 @@ impl Toast {
         c.shadow(b, 12.0, 18.0, 0.55);
         c.fill_v(b, 12.0, C(0x1d1d1d, 1.0), C(0x121212, 1.0));
         // Red: something did not work.
-        let bad = matches!(self.kind, Kind::Failed | Kind::Hotkey | Kind::Stopped | Kind::FilmFull | Kind::FilmFailed | Kind::FilmKept);
+        let bad = matches!(self.kind, Kind::Failed | Kind::NoGame | Kind::Hotkey | Kind::Stopped | Kind::FilmFull | Kind::FilmFailed | Kind::FilmKept);
         if bad {
             c.edge(b, 12.0, C(RED.0, 0.75), C(RED.0, 0.3));
         } else {
@@ -73,15 +75,16 @@ impl Toast {
         let (title, sub, icon) = match self.kind {
             Kind::Saved => ("Clip saved".to_string(), self.len.map_or(String::new(), crate::ui::clock), icons::CHECK),
             Kind::Failed => ("Clip not saved".to_string(), "Check the save folder".to_string(), icons::ALERT_TRIANGLE),
+            Kind::NoGame => ("No game to record".to_string(), "Settings can switch to Desktop".to_string(), icons::DEVICE_GAMEPAD_2),
             Kind::Hotkey => (format!("{} is in use", self.hotkey), "Choose another hotkey".to_string(), icons::KEYBOARD),
             Kind::Ready => ("Replay is on".to_string(), self.keys.clone(), icons::PLAYER_RECORD),
             Kind::Stopped => ("Replay stopped".to_string(), "It starts again by itself".to_string(), icons::ALERT_TRIANGLE),
             Kind::Again => ("Replay is on again".to_string(), "The buffer starts from zero".to_string(), icons::PLAYER_RECORD),
-            Kind::Update => ("Update available".to_string(), format!("Open OpenClip to get {}", self.hotkey), icons::DOWNLOAD),
-            Kind::Filming => ("Recording started".to_string(), self.record.as_ref().map_or("Stop it in OpenClip".to_string(), |k| format!("{k} stops it")), icons::PLAYER_RECORD),
+            Kind::Update => ("Update available".to_string(), format!("Open Reika to get {}", self.hotkey), icons::DOWNLOAD),
+            Kind::Filming => ("Recording started".to_string(), self.record.as_ref().map_or("Stop it in Reika".to_string(), |k| format!("{k} stops it")), icons::PLAYER_RECORD),
             Kind::Filmed => ("Recording saved".to_string(), self.len.map_or(String::new(), crate::ui::clock), icons::CHECK),
             Kind::FilmFull => ("Recording stopped".to_string(), "It is saved. The disk is full".to_string(), icons::ALERT_TRIANGLE),
-            Kind::FilmKept => ("Recording not ready yet".to_string(), "It is safe. OpenClip tries again".to_string(), icons::ALERT_TRIANGLE),
+            Kind::FilmKept => ("Recording not ready yet".to_string(), "It is safe. Reika tries again".to_string(), icons::ALERT_TRIANGLE),
             Kind::FilmFailed => ("Recording not possible".to_string(), "Check the save folder".to_string(), icons::ALERT_TRIANGLE),
         };
         let mut x = PAD + 10.0;
@@ -219,9 +222,14 @@ fn place(area: RECT, corner: u32, scale: f32) -> (i32, i32) {
 }
 
 pub fn run(kind: &str, path: Option<PathBuf>) {
+    // A key asks for a clip: only the sound, no popup.
+    if kind == "pressed" {
+        return crate::sound::play(true, true);
+    }
     let kind = match kind {
         "saved" => Kind::Saved,
         "failed" => Kind::Failed,
+        "nogame" => Kind::NoGame,
         "hotkey" => Kind::Hotkey,
         "stopped" => Kind::Stopped,
         "again" => Kind::Again,
@@ -239,8 +247,8 @@ pub fn run(kind: &str, path: Option<PathBuf>) {
         let good = matches!(kind, Kind::Saved | Kind::Filmed);
         // These popups come in any case.
         let always = matches!(kind, Kind::Hotkey | Kind::Stopped | Kind::Again | Kind::Update | Kind::FilmFull | Kind::FilmFailed | Kind::FilmKept);
-        // The start of a recording has no sound: it would be in the recording.
-        if s.sound && (good || matches!(kind, Kind::Failed | Kind::Stopped | Kind::FilmFull | Kind::FilmFailed | Kind::FilmKept)) {
+        // The start of a recording has no sound: it would be in the recording. A saved clip has none: see "pressed".
+        if s.sound && matches!(kind, Kind::Filmed | Kind::Failed | Kind::NoGame | Kind::Stopped | Kind::FilmFull | Kind::FilmFailed | Kind::FilmKept) {
             crate::sound::play(good, !s.popup && !always);
         }
         if !s.popup && !always {
@@ -266,13 +274,13 @@ pub fn run(kind: &str, path: Option<PathBuf>) {
             ..Default::default()
         };
         RegisterClassW(&class);
-        // On the screen that OpenClip records.
+        // On the screen that Reika records.
         let (area, monitor) = crate::screens::work_area(&std::env::var(SCREEN).unwrap_or_default());
         let (mut dpi, mut dpi_y) = (GetDpiForSystem(), 0);
         let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y);
         let scale = dpi as f32 / 96.0;
         let (x, y) = place(area, s.corner, scale);
-        let title = wide("OpenClip");
+        let title = wide("Reika");
         let Ok(hwnd) = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             CLASS,

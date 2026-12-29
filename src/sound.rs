@@ -1,4 +1,4 @@
-//! Two short sounds: a clip was saved, and a clip was not saved. They are calculated here, so there is no sound file.
+//! Two short sounds: a key saves a clip (or a recording was saved), and a clip was not saved. They are calculated here, so there is no sound file.
 //! The popup process plays them. The recorder itself loads nothing for them.
 
 use windows::core::PCWSTR;
@@ -29,6 +29,17 @@ fn samples(notes: &[Note]) -> Vec<i16> {
     let n = v.len();
     // The end goes to zero.
     v.iter().enumerate().map(|(i, s)| (s / top * 0.34 * ((n - i) as f32 / 480.0).min(1.0) * 32767.0) as i16).collect()
+}
+
+/// Where the sound of a key is in a recording (one channel), and how much it is like it there: 1 = the same.
+/// The first 50 ms are enough, so it also finds a sound that is cut off.
+#[cfg(test)]
+pub fn find(sound: &[f32]) -> (usize, f32) {
+    let key: Vec<f32> = samples(&SAVED)[..RATE / 20].iter().map(|v| *v as f32).collect();
+    let size = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    let all = size(&key);
+    let like = |w: &[f32]| w.iter().zip(&key).map(|(a, b)| a * b).sum::<f32>() / (all * size(w)).max(1e-9);
+    sound.windows(key.len()).map(like).enumerate().fold((0, 0.0), |a, b| if b.1 > a.1 { b } else { a })
 }
 
 /// A complete WAV file, one channel.
@@ -66,7 +77,7 @@ pub fn play(ok: bool, wait: bool) {
 mod tests {
     use super::*;
 
-    /// Short, not too loud, quiet at both ends. Nothing is played. `OPENCLIP_SOUNDS` = folder for the two files.
+    /// Short, not too loud, quiet at both ends. Nothing is played. `REIKA_SOUNDS` = folder for the two files.
     #[test]
     fn sounds() {
         for (ok, name) in [(true, "saved.wav"), (false, "failed.wav")] {
@@ -77,7 +88,7 @@ mod tests {
             assert!(s[0].abs() < 50 && s[s.len() - 1].abs() < 50);
             let f = wav(ok);
             assert_eq!(f.len(), 44 + s.len() * 2);
-            if let Ok(d) = std::env::var("OPENCLIP_SOUNDS") {
+            if let Ok(d) = std::env::var("REIKA_SOUNDS") {
                 std::fs::write(std::path::Path::new(&d).join(name), f).unwrap();
             }
         }

@@ -1,5 +1,5 @@
-//! The log: what OpenClip does, what goes wrong, and the facts about the PC that explain a fault.
-//! It is the text file `openclip-log.txt` next to the program. Nothing sends it.
+//! The log: what Reika does, what goes wrong, and the facts about the PC that explain a fault.
+//! It is the text file `reika-log.txt` next to the program. Nothing sends it.
 //! Only events go in, never a line for each frame. Clip names, folders and the name of the user stay out.
 
 use crate::settings::Settings;
@@ -41,7 +41,7 @@ enum Job {
 }
 
 pub fn path() -> PathBuf {
-    Settings::path().with_file_name("openclip-log.txt")
+    Settings::path().with_file_name("reika-log.txt")
 }
 
 pub fn is_on() -> bool {
@@ -194,7 +194,7 @@ struct Alone(HANDLE, bool);
 impl Alone {
     fn wait() -> Alone {
         unsafe {
-            let name = if cfg!(test) { w!("openclip_log_test") } else { w!("openclip_log") };
+            let name = if cfg!(test) { w!("reika_log_test") } else { w!("reika_log") };
             let Ok(m) = CreateMutexW(None, false, name) else { return Alone(HANDLE::default(), false) };
             // Abandoned: the other process ended in the middle of it. Then it is ours.
             let got = WaitForSingleObject(m, INFINITE);
@@ -241,7 +241,7 @@ fn newer(all: &[u8]) -> String {
     let from = all[from..].iter().position(|b| *b == b'\n').map_or(from, |i| from + i + 1);
     let text = String::from_utf8_lossy(all);
     let mut head = String::new();
-    if let Some(i) = text.rfind("\nOpenClip ").map(|i| i + 1).or_else(|| text.starts_with("OpenClip ").then_some(0)) {
+    if let Some(i) = text.rfind("\nReika ").map(|i| i + 1).or_else(|| text.starts_with("Reika ").then_some(0)) {
         let mut rows = text[i..].split_inclusive('\n');
         head.push_str(rows.next().unwrap());
         head.extend(rows.take_while(|l| l.starts_with("  ")));
@@ -318,13 +318,22 @@ unsafe extern "system" fn broken(e: *const EXCEPTION_POINTERS) -> i32 {
 
 // ---------------------------------------------------------------- the facts
 
+/// The settings of the auto clip. "Competitive only" is the first thing to know when no clips come.
+fn auto(s: &Settings) -> String {
+    let events: Vec<_> = crate::killfeed::EVENTS.iter().enumerate().filter(|(i, _)| s.auto >> i & 1 == 1).map(|(_, e)| *e).collect();
+    if events.is_empty() {
+        return "off".into();
+    }
+    format!("{}. {}. Detector pictures {}", events.join(", "), if s.auto_ranked { "Competitive only" } else { "All modes" }, if s.auto_pictures { "on" } else { "off" })
+}
+
 /// The recorder starts, or the user turned the log on: the facts about the PC and the settings.
 /// In a thread, because the start of the recording must not wait for it.
 pub fn begin(why: &str, s: &Settings) {
     if !ON.load(Ordering::Relaxed) {
         return;
     }
-    let mut first = format!("OpenClip {}\r\n", crate::update::VERSION);
+    let mut first = format!("Reika {}\r\n", crate::update::VERSION);
     let (why, s) = (line(&stamp(false), why), s.clone());
     std::thread::spawn(move || {
         for l in unsafe { pc() } {
@@ -348,12 +357,15 @@ fn facts(s: &Settings) -> Vec<(&'static str, String)> {
         ("Keys", s.keys().iter().map(|k| format!("{} {} s", k.name(), k.seconds)).collect::<Vec<_>>().join(", ")),
         ("Recording key", s.record().map_or("none".into(), |k| k.name())),
         ("Video", format!("{}, {} fps, quality {}", if s.height == 0 { "size of the screen".into() } else { format!("{} lines", s.height) }, s.fps, s.quality)),
+        ("Records", if s.desktop { "the desktop" } else { "only the game" }.into()),
         ("Recorded screen", own(&s.screen).into()),
         ("Replay", if s.disk { "on the disk" } else { "in RAM" }.into()),
         ("Desktop sound", if s.desktop_audio { format!("on, device {}", own(&s.sound_device)) } else { on(false) }),
         ("Microphone", if s.mic { format!("on, device {}, {} %", own(&s.mic_device), s.mic_volume) } else { on(false) }),
         ("Storage limit", if s.limit_gb == 0 { on(false) } else { format!("{} GB", s.limit_gb) }),
         ("Popup, sound, folders for games", [s.popup, s.sound, s.folders].map(on).join(", ")),
+        ("Picture behind the window, snow", [s.backdrop, s.snow].map(on).join(", ")),
+        ("Auto clip for Valorant", auto(s)),
         ("Discord status, updates", [s.discord, s.updates].map(on).join(", ")),
     ]
 }
@@ -449,8 +461,8 @@ mod tests {
 
     #[test]
     fn stays_small() {
-        let p = std::env::temp_dir().join(format!("openclip-log-{}.txt", std::process::id()));
-        std::fs::write(&p, "OpenClip 1\r\n  the pc\r\n\r\n").unwrap();
+        let p = std::env::temp_dir().join(format!("reika-log-{}.txt", std::process::id()));
+        std::fs::write(&p, "Reika 1\r\n  the pc\r\n\r\n").unwrap();
         let mut most = 0;
         for i in 0..30_000 {
             append(&p, &format!("line {i} {}\r\n", "x".repeat(50)), false);
@@ -459,7 +471,7 @@ mod tests {
         let t = std::fs::read_to_string(&p).unwrap();
         std::fs::remove_file(&p).unwrap();
         assert!(most < MOST as u64 + 1000 && t.len() > MOST / 4, "{most} {}", t.len());
-        assert!(t.starts_with("OpenClip 1\r\n  the pc\r\n(Older lines") && t.ends_with("x\r\n") && t.contains("line 29999 "));
+        assert!(t.starts_with("Reika 1\r\n  the pc\r\n(Older lines") && t.ends_with("x\r\n") && t.contains("line 29999 "));
         // No line is cut, and none is missing in the part that is left.
         let nr: Vec<u32> = t.lines().filter_map(|l| l.strip_prefix("line ")?.split(' ').next()?.parse().ok()).collect();
         assert!(nr.windows(2).all(|w| w[0] + 1 == w[1]));
@@ -470,7 +482,7 @@ mod tests {
     /// each has its own file and its own handle to the lock.
     #[test]
     fn no_line_is_lost() {
-        let p = std::env::temp_dir().join(format!("openclip-log-many-{}.txt", std::process::id()));
+        let p = std::env::temp_dir().join(format!("reika-log-many-{}.txt", std::process::id()));
         let _ = std::fs::remove_file(&p);
         const N: usize = 4000;
         std::thread::scope(|s| {
@@ -495,7 +507,7 @@ mod tests {
     /// The disk hangs: the writer takes nothing. The caller goes on.
     #[test]
     fn the_caller_never_waits() {
-        let p = std::env::temp_dir().join(format!("openclip-wait-{}.txt", std::process::id()));
+        let p = std::env::temp_dir().join(format!("reika-wait-{}.txt", std::process::id()));
         let (q, _jobs) = sync_channel(2);
         QUEUE.set(q).ok().unwrap();
         set(true);
@@ -547,7 +559,7 @@ mod tests {
 
     #[test]
     fn finish_reports_repetitions_once() {
-        let p = std::env::temp_dir().join(format!("openclip-finish-{}.txt", std::process::id()));
+        let p = std::env::temp_dir().join(format!("reika-finish-{}.txt", std::process::id()));
         let (q, jobs) = sync_channel(4);
         std::thread::scope(|s| {
             s.spawn(|| writer(jobs, &p));
@@ -563,6 +575,14 @@ mod tests {
         std::fs::remove_file(p).unwrap();
         assert_eq!(text.matches("came 3 times").count(), 1);
         assert!(text.ends_with("FAULT: Crash: test\r\n"));
+    }
+
+    #[test]
+    fn auto_clip_settings() {
+        let of = |auto, auto_ranked| super::auto(&Settings { auto, auto_ranked, ..Default::default() });
+        assert_eq!(of(0, true), "off");
+        assert_eq!(of(0b10101, true), "Kill, 3K, Ace. Competitive only. Detector pictures off");
+        assert_eq!(of(1, false), "Kill. All modes. Detector pictures off");
     }
 
     #[test]

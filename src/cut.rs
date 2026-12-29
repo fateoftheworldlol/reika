@@ -496,14 +496,14 @@ fn track(t: &[u8], movie: u32, size: u64) -> io::Result<Option<Track>> {
         }
     }
     let frame = if video { (be32(tkhd, m + 36)?, be32(tkhd, m + 40)?) } else { (0, 0) };
-    // Only OpenClip has tracks with these names that are off.
+    // Only Reika has tracks with these names that are off.
     let name = h.get(24..).unwrap_or(&[]).split(|b| *b == 0).next().unwrap_or(&[]);
     let part = PARTS.iter().position(|p| p.as_bytes() == name).filter(|_| !video && be32(tkhd, 0).map_or(false, |f| f & 1 == 0));
     Ok(Some(Track { video, part, scale, size: frame, hdlr: hdlr.to_vec(), head, stsd, tkhd_matrix, samples, zero, own: vec![], sets: vec![] }))
 }
 
 impl Track {
-    /// Sound that OpenClip cannot take over as it is, for example Opus in an mkv file.
+    /// Sound that Reika cannot take over as it is, for example Opus in an mkv file.
     fn foreign(&self) -> bool {
         !self.video && self.stsd.is_empty()
     }
@@ -793,7 +793,7 @@ pub fn cut(src: &Path, out: &Path, a: f64, b: f64, how: &Sound, player: &dyn Fn(
     let test = v.samples[first..=last].iter().filter(|s| s.key).map(|s| v.time(s) - a).filter(|t| *t >= 0.0).min_by(|x, y| (x - (b - a) / 2.0).abs().total_cmp(&(y - (b - a) / 2.0).abs())).unwrap_or(0.0);
     for t in &mut tracks {
         if t.video {
-            let step = Steps(vec![out.with_extension("openclip-start.mp4")]);
+            let step = Steps(vec![out.with_extension("reika-start.mp4")]);
             let clean = if how.no_video { Ok(None) } else { t.clean_start(&mut f, (first, last), a, b, &step.0[0], &|x, y, p| encode(x + late, y + late, p)) };
             if let Err(e) = &clean {
                 #[cfg(test)]
@@ -833,7 +833,7 @@ pub fn cut(src: &Path, out: &Path, a: f64, b: f64, how: &Sound, player: &dyn Fn(
         let start = ((a - (t.samples[0].dts as i64 - t.zero) as f64 / t.scale as f64) * RATE as f64).round() / RATE as f64;
         let mut t = t.clone();
         t.zero = t.samples[0].dts as i64;
-        let file = out.with_extension(format!("openclip-sound{}", steps.0.len()));
+        let file = out.with_extension(format!("reika-sound{}", steps.0.len()));
         steps.0.push(file.clone());
         write(&mut f, &file, &ftyp, std::slice::from_ref(&t), 0.0, b - a + start)?;
         Ok(Source { file, start, level })
@@ -877,7 +877,7 @@ pub fn cut(src: &Path, out: &Path, a: f64, b: f64, how: &Sound, player: &dyn Fn(
     }
     for t in tracks.iter_mut().filter(|t| !t.video) {
         let gain = how.gain * t.part.map_or(1.0, |p| how.parts[p]);
-        // Only the mix of OpenClip is made again. It is the only track that is not a part.
+        // Only the mix of Reika is made again. It is the only track that is not a part.
         let from = match (&mix, t.part) {
             (Some(m), None) => m.clone(),
             _ if gain != 1.0 || how.bitrate > 0 || foreign => vec![source(t, 1.0)?],
@@ -931,10 +931,10 @@ pub fn join(video: &Path, sound: Option<&Path>, out: &Path) -> io::Result<()> {
     write(&mut f, out, &ftyp, &tracks, 0.0, end)
 }
 
-/// OpenClip wrote this file: its picture track has that name.
+/// Reika wrote this file, or OpenClip, as the program was called before: its picture track has that name.
 pub fn is_ours(src: &Path) -> bool {
     let read = || index(&mut File::open(src)?);
-    read().map_or(false, |(_, t)| t.iter().any(|t| t.video && t.hdlr.windows(9).any(|w| w == b"OpenClip\0")))
+    read().map_or(false, |(_, t)| t.iter().any(|t| t.video && (t.hdlr.windows(6).any(|w| w == b"Reika\0") || t.hdlr.windows(9).any(|w| w == b"OpenClip\0"))))
 }
 
 /// Are there pictures in the file that no player shows? See the top of this file. `start`: only those before the first
@@ -1248,14 +1248,14 @@ pub mod tests {
     /// A tone for each part of the sound.
     pub const TONES: [f32; 3] = [440.0, 1000.0, 3000.0];
 
-    /// The picture of the clip OPENCLIP_TEST_FILE with new sound: the mix and three parts, each with its tone,
+    /// The picture of the clip REIKA_TEST_FILE with new sound: the mix and three parts, each with its tone,
     /// written as the recorder does it. The tone of part 1 starts at second 2.
     pub fn clip_with_parts(out: &Path) -> f64 {
         unsafe {
             let _ = windows::Win32::System::Ole::OleInitialize(None);
             windows::Win32::Media::MediaFoundation::MFStartup(windows::Win32::Media::MediaFoundation::MF_VERSION, 1).unwrap();
         }
-        let mut f = File::open(std::env::var("OPENCLIP_TEST_FILE").unwrap()).unwrap();
+        let mut f = File::open(std::env::var("REIKA_TEST_FILE").unwrap()).unwrap();
         let (_, tracks) = index(&mut f).unwrap();
         let v = tracks.iter().find(|t| t.video).unwrap();
         let i = v.stsd.windows(4).position(|w| w == b"avcC").unwrap() + 4;
@@ -1285,7 +1285,7 @@ pub mod tests {
                 }
                 c.frame(&mut pcm, t != 2 || on(1, b * FRAME + FRAME - 1), &mut |f| frames.push(f)).unwrap();
             }
-            AudioInfo { frames, lead_ms: 0, bitrate: AAC_BITRATE, name: if t == 0 { "OpenClip" } else { PARTS[t - 1] } }
+            AudioInfo { frames, lead_ms: 0, bitrate: AAC_BITRATE, name: if t == 0 { "Reika" } else { PARTS[t - 1] } }
         }).collect();
         mp4::write(out, &VideoInfo { width: v.size.0 >> 16, height: v.size.1 >> 16, fps, sps, pps, pps2: None }, &frames, &sound).unwrap();
         len
@@ -1298,7 +1298,7 @@ pub mod tests {
             let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
             windows::Win32::Media::MediaFoundation::MFStartup(windows::Win32::Media::MediaFoundation::MF_VERSION, windows::Win32::Media::MediaFoundation::MFSTARTUP_LITE).unwrap();
         }
-        let dir = std::env::temp_dir().join(format!("openclip-sound-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("reika-sound-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = |n: &str| dir.join(n);
         // The first sound of Windows' reader that is not silent. The first moment of a beep is soft.
@@ -1343,8 +1343,8 @@ pub mod tests {
             mp4::write(p, &VideoInfo { width: 1920, height: 1080, fps, sps: &sps, pps: &[0x68, 0xee, 0x3c, 0x80], pps2: None }, &frames, &names.iter().map(|n| sound(n)).collect::<Vec<_>>()).unwrap();
         };
         let (a, b, out) = (file("a.mp4"), file("b.mp4"), file("cut.mp4"));
-        clip(&a, 60, 120, &["OpenClip"]);
-        clip(&b, 50, 101, &["OpenClip", PARTS[0], PARTS[2]]);
+        clip(&a, 60, 120, &["Reika"]);
+        clip(&b, 50, 101, &["Reika", PARTS[0], PARTS[2]]);
         near(&a, &[0.5, 1.5], 0.002);
         for (from, bitrate) in [(0.0, 0), (0.2, 0), (0.21, 0), (0.2, 128_000), (0.21, 128_000)] {
             cut(&a, &out, from, 9.0, &Sound { bitrate, ..Sound::SAME }, &|_| 0.0, &|p, x, y| unsafe { crate::media::pcm(p, x, y) }.map_err(|e| bad(&e.message())), &|_, _, _| Err(bad("no encoder here"))).unwrap();
@@ -1363,7 +1363,7 @@ pub mod tests {
         let sps = [0x67, 0x64, 0x00, 0x2a, 0xac, 0x2b, 0x40, 0x3c, 0x01, 0x13, 0xf2, 60];
         for size in [10_000_000, 30_000_000] {
             let frames: Vec<Frame> = (0..200).map(|i| Frame { data: crate::ring::large(&store, size), key: i % 30 == 0, index: i }).collect();
-            let sound = AudioInfo { frames: (0..150).map(|_| vec![1u8; 9].into()).collect(), lead_ms: 0, bitrate: AAC_BITRATE, name: "OpenClip" };
+            let sound = AudioInfo { frames: (0..150).map(|_| vec![1u8; 9].into()).collect(), lead_ms: 0, bitrate: AAC_BITRATE, name: "Reika" };
             let (head, data) = mp4::header(&VideoInfo { width: 640, height: 360, fps: 60, sps: &sps, pps: &[0x68, 0xee, 0x3c, 0x80], pps2: None }, &frames, &[sound]);
             assert_eq!(data, 200 * size as u64 + 150 * 9);
             let end = head.len() as u64 + data;
@@ -1381,13 +1381,13 @@ pub mod tests {
     /// A damaged file gives an error, it never ends the program. Each file has some wrong bytes in its index.
     #[test]
     fn damaged_files() {
-        let dir = std::env::temp_dir().join(format!("openclip-damaged-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("reika-damaged-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (good, test, out) = (dir.join("good.mp4"), dir.join("test"), dir.join("out.mp4"));
         let sps = [0x67, 0x64, 0x00, 0x2a, 0xac, 0x2b, 0x40, 0x3c, 0x01, 0x13, 0xf2, 60];
         let frames: Vec<Frame> = (0..90).map(|i| Frame { data: vec![0, 0, 0, 1, 0x65].into(), key: i % 30 == 0, index: i }).collect();
         let sound = |name| AudioInfo { frames: (0..70).map(|_| vec![1u8; 9].into()).collect(), lead_ms: 0, bitrate: AAC_BITRATE, name };
-        mp4::write(&good, &VideoInfo { width: 640, height: 360, fps: 60, sps: &sps, pps: &[0x68, 0xee, 0x3c, 0x80], pps2: None }, &frames, &[sound("OpenClip"), sound(PARTS[0]), sound(PARTS[1])]).unwrap();
+        mp4::write(&good, &VideoInfo { width: 640, height: 360, fps: 60, sps: &sps, pps: &[0x68, 0xee, 0x3c, 0x80], pps2: None }, &frames, &[sound("Reika"), sound(PARTS[0]), sound(PARTS[1])]).unwrap();
         let mp4 = std::fs::read(&good).unwrap();
         // Header, segment, one track, a cluster with three blocks.
         let el = |id: &[u8], v: &[u8]| [id, &[0x40 | (v.len() >> 8) as u8, v.len() as u8], v].concat();
@@ -1478,7 +1478,7 @@ pub mod tests {
     #[test]
     #[ignore]
     fn write_parts() {
-        let out = std::path::PathBuf::from(std::env::var("OPENCLIP_TEST_OUT").unwrap()).join("parts.mp4");
+        let out = std::path::PathBuf::from(std::env::var("REIKA_TEST_OUT").unwrap()).join("parts.mp4");
         println!("{:.2} s, {} KB", clip_with_parts(&out), std::fs::metadata(&out).unwrap().len() / 1000);
     }
 }

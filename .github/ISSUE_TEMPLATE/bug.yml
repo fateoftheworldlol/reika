@@ -1,5 +1,5 @@
 name: Something is wrong
-description: A clip is broken, OpenClip does not record, or the window does something strange.
+description: A clip is broken, Reika does not record, or the window does something strange.
 labels: [bug]
 body:
   - type: textarea
@@ -29,7 +29,7 @@ body:
   - type: input
     id: version
     attributes:
-      label: OpenClip version
+      label: Reika version
       description: You find it in the settings.
       placeholder: 0.3.0
     validations:
@@ -38,7 +38,7 @@ body:
     id: log
     attributes:
       label: Log
-      description: In the settings, click "Open folder" next to "Log" and drag `openclip-log.txt` into this box. It has the names of your games and sound devices, but not your clips or your user name. Version 0.2.0 and older have no log.
+      description: In the settings, click "Open folder" next to "Log" and drag `reika-log.txt` into this box. It has the names of your games and sound devices, but not your clips or your user name. Version 0.2.0 and older have no log.
   - type: textarea
     id: more
     attributes:

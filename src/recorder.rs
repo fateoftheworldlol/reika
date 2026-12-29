@@ -57,6 +57,8 @@ pub struct Config {
     pub no_direct: bool,
     /// Measurement only: convert with the video processor of the driver, not with the shader.
     pub no_shader: bool,
+    /// Record only the window of the game (`Shared::window`), not the whole screen.
+    pub game: bool,
 }
 
 /// How a new clip gets its name and folder.
@@ -98,9 +100,31 @@ pub struct Stats {
     pub saved: (u32, u64),
 }
 
+/// A clip that the recorder must save. All times are in ms before `made`.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Request {
+    pub made: Instant,
+    pub start: u64,
+    pub end: u64,
+    /// The kills of an automatic clip. A clip of a key has none.
+    pub kills: Vec<u64>,
+}
+
+impl Request {
+    /// The last seconds up to now.
+    pub fn last(seconds: u32) -> Request {
+        Request { made: Instant::now(), start: seconds as u64 * 1000, end: 0, kills: vec![] }
+    }
+
+    /// The frame that was due `ago` ms before the request. `n` = the number of the next frame, `late` = the ms since the request.
+    fn frame(ago: u64, late: u64, n: u64, fps: u32) -> u64 {
+        n.saturating_sub((ago + late) * fps as u64 / 1000)
+    }
+}
+
 pub struct Shared {
-    /// Save a clip of this number of seconds. 0 = nothing to do.
-    pub save: AtomicU32,
+    /// The clips to save. Use `ask` to add one.
+    pub save: std::sync::Mutex<Vec<Request>>,
     pub quit: AtomicBool,
     pub saves_done: AtomicU32,
     /// Goes up with each pass of the recorder. When it stays the same, the recorder hangs.
@@ -119,6 +143,10 @@ pub struct Shared {
     /// The screen to record: its name, and a number that goes up with each change.
     pub screen: std::sync::Mutex<String>,
     pub screen_nr: AtomicU32,
+    /// The window of the game. 0 = no game runs.
+    pub window: AtomicIsize,
+    /// A clip was not possible because no game was in it.
+    pub no_game: AtomicBool,
     pub stats: std::sync::Mutex<Stats>,
     /// Loudness of the microphone in percent.
     pub mic_volume: Arc<AtomicU32>,
@@ -133,7 +161,7 @@ pub struct Shared {
 impl Shared {
     pub fn new() -> Arc<Self> {
         Arc::new(Shared {
-            save: AtomicU32::new(0),
+            save: Default::default(),
             beat: AtomicU32::new(0),
             fails: AtomicU32::new(0),
             quit: AtomicBool::new(false),
@@ -146,12 +174,29 @@ impl Shared {
             name: std::sync::Mutex::new(Naming { pattern: crate::settings::NAME.into(), date: 0, folders: false }),
             screen: Default::default(),
             screen_nr: AtomicU32::new(0),
+            window: AtomicIsize::new(0),
+            no_game: AtomicBool::new(false),
             stats: Default::default(),
             mic_volume: Arc::new(AtomicU32::new(100)),
             film: AtomicBool::new(false),
             film_ms: AtomicU32::new(0),
             film_game: Default::default(),
         })
+    }
+
+    /// Ask for a clip. Two keys at the same moment make one clip, the longer one. An automatic clip is always its own.
+    pub fn ask(&self, r: Request) {
+        let mut all = self.save.lock().unwrap();
+        match all.iter_mut().find(|x| x.kills.is_empty() && r.kills.is_empty()) {
+            Some(x) => x.start = x.start.max(r.start),
+            None => all.push(r),
+        }
+    }
+
+    /// The replay is gone, so the clips that wait are not possible.
+    pub fn refuse(&self) {
+        let all = std::mem::take(&mut *self.save.lock().unwrap());
+        all.iter().for_each(|_| saved(self, None));
     }
 }
 
@@ -205,7 +250,7 @@ fn clip_audio(sh: &audio::AudioShared, first: u64, last: u64, fps: u32) -> Vec<m
         sh.wake();
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    let names = std::iter::once("OpenClip").chain(audio::PARTS);
+    let names = std::iter::once("Reika").chain(audio::PARTS);
     let mut v: Vec<mp4::AudioInfo> = sh.rings.lock().unwrap().iter().zip(names).map(|(ring, name)| {
         let (got, frames) = ring.range(k_start, k_end);
         let lead_ms = (((got as i64 * FRAME - d0).max(0) * 1000 + RATE / 2) / RATE) as u32;
@@ -325,10 +370,8 @@ fn run_loop(cfg: Config, shared: Arc<Shared>) {
             }
         }
         shared.fails.fetch_add(1, Ordering::Relaxed);
-        // The replay is gone, so a clip that the user asked for in the last moment is not possible.
-        if shared.save.swap(0, Ordering::Relaxed) > 0 {
-            saved(&shared, None);
-        }
+        // Also a clip that the user asked for in the last moment.
+        shared.refuse();
         if cfg.test {
             std::process::exit(1);
         }
@@ -393,21 +436,39 @@ pub fn saved(shared: &Shared, clip: Option<PathBuf>) {
     }
 }
 
-/// Did the user ask for a clip? Then save it. `n` = the number of the next frame.
-fn save_clip(cfg: &Config, shared: &Arc<Shared>, ring: &ring::Ring, n: u64, size: (u32, u32), fill: Option<&h264::StreamInfo>, sound: Option<&Arc<audio::AudioShared>>) {
-    let want = shared.save.swap(0, Ordering::Relaxed).min(cfg.clip_seconds);
-    if want == 0 {
-        return;
-    }
+/// The start of a clip that shows a game: not before the first picture of it. None: the game is not in this clip.
+fn with_game(start: u64, end: u64, seen: Option<(u64, u64)>) -> Option<u64> {
+    let Some((first, last)) = seen else { return Some(start) };
+    (last >= start && first < end).then_some(start.max(first))
+}
+
+/// Did somebody ask for clips? Then save them. `n` = the number of the next frame.
+/// `seen` = the first and the last frame with the game. None = the whole screen is recorded.
+fn save_clips(seen: Option<(u64, u64)>, cfg: &Config, shared: &Arc<Shared>, ring: &ring::Ring, n: u64, size: (u32, u32), fill: Option<&h264::StreamInfo>, sound: Option<&Arc<audio::AudioShared>>) {
+    let all = std::mem::take(&mut *shared.save.lock().unwrap());
+    all.into_iter().for_each(|r| save_clip(r, seen, cfg, shared, ring, n, size, fill, sound));
+}
+
+fn save_clip(r: Request, seen: Option<(u64, u64)>, cfg: &Config, shared: &Arc<Shared>, ring: &ring::Ring, n: u64, size: (u32, u32), fill: Option<&h264::StreamInfo>, sound: Option<&Arc<audio::AudioShared>>) {
     let ((w, h), fps) = (size, cfg.fps);
+    let late = r.made.elapsed().as_millis() as u64;
+    let frame = |ago: u64| Request::frame(ago, late, n, fps);
+    let clip_start = frame(r.start).max(n.saturating_sub(cfg.clip_seconds as u64 * fps as u64));
+    let clip_end = frame(r.end);
+    let Some(clip_start) = with_game(clip_start, clip_end, seen) else {
+        crate::log::note("No clip: no game was in front in this time");
+        shared.no_game.store(true, Ordering::Relaxed);
+        return saved(shared, None);
+    };
+    let kills: Vec<u64> = r.kills.iter().map(|k| frame(*k)).collect();
     // The writer thread shares the frame data. The recorder does not wait for the disk.
-    let clip_start = n.saturating_sub(want as u64 * fps as u64);
-    let frames = ring.snapshot(clip_start);
+    let mut frames = ring.snapshot(clip_start);
+    frames.retain(|f| f.index < clip_end);
     let fill2 = fill.cloned();
-    let clip_end = n;
     let (sps, pps) = (ring.sps.clone(), ring.pps.clone());
     let game = shared.game.lock().unwrap().clone();
-    let (folder, name, time) = (cfg.folder.clone(), shared.name.lock().unwrap().clone(), unsafe { GetLocalTime() });
+    let (folder, mut name, time) = (cfg.folder.clone(), shared.name.lock().unwrap().clone(), unsafe { GetLocalTime() });
+    name.pattern = crate::settings::titled(&name.pattern, kills.len());
     let open = Open::new();
     let shared2 = shared.clone();
     let ash = sound.cloned();
@@ -443,6 +504,12 @@ fn save_clip(cfg: &Config, shared: &Arc<Shared>, ring: &ring::Ring, n: u64, size
                     "Clip saved: {:.1} s, {:.1} MB, {} sound tracks, {} ms",
                     (frames[frames.len() - 1].index - frames[0].index + 1) as f64 / fps as f64, bytes as f64 / 1e6, sound.len(), whole.elapsed().as_millis()
                 ));
+                if !kills.is_empty() {
+                    // From the real first frame. A kill before it is not in the clip.
+                    let at: Vec<f64> = kills.iter().filter_map(|k| k.checked_sub(frames[0].index)).map(|k| k as f64 / fps as f64).collect();
+                    crate::log::note(format!("Kills in this clip at {} s", at.iter().map(|k| format!("{k:.1}")).collect::<Vec<_>>().join(", ")));
+                    let _ = crate::games::set_kills(&path, &at);
+                }
                 done = Some(path);
             }
             Err(e) => {
@@ -622,13 +689,16 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
     let (mut gone, mut pass) = (0, Instant::now());
     let mut stats_at = Instant::now();
     let mut again = false;
+    // Only the game: the first and the last frame with it, and if it still runs.
+    let (mut seen, mut playing) = (cfg.game.then_some((u64::MAX, 0)), false);
     crate::log::step("recording");
     while !shared.quit.load(Ordering::Relaxed) {
         shared.beat.fetch_add(1, Ordering::Relaxed);
         let took = std::mem::replace(&mut pass, Instant::now()).elapsed().as_millis().min(300);
         let was = n;
         let before = gone;
-        gone = if cap.is_lost() { gone + took } else { 0 };
+        // Behind another window the game needs no picture, so nobody asks for one.
+        gone = if cap.is_lost() && !cap.away { gone + took } else { 0 };
         if before > 0 && gone == 0 {
             crate::log::note(format!("The picture of the screen is back. The last wait was {before} ms"));
         }
@@ -649,6 +719,11 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
         if cap.elsewhere {
             again = true;
             break;
+        }
+        if cfg.game {
+            let window = shared.window.load(Ordering::Relaxed);
+            cap.game = Some(window);
+            playing &= window != 0;
         }
         let changed;
         let t0;
@@ -716,6 +791,11 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
         } else {
             idle_passes = idle_passes.saturating_add(1);
         }
+        // The first picture of a game is a keyframe, so a clip can start there and not with black.
+        let begins = cfg.game && !cap.away && changed && !playing;
+        if let Some((first, last)) = seen.as_mut().filter(|_| !cap.away && (changed || playing)) {
+            (*first, *last, playing) = (if begins { n } else { *first }, n, true);
+        }
         if !fill_checked && !ring.sps.is_empty() && !ring.pps.is_empty() {
             fill_checked = true;
             if enc.can_force && !cfg.no_fill {
@@ -729,7 +809,7 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
             }
         }
         // A keyframe is due every `gop` frames. On a still screen it is made one time, from the last picture.
-        let key_due = encoded == 0 || n.saturating_sub(key_at) >= gop as u64;
+        let key_due = encoded == 0 || begins || n.saturating_sub(key_at) >= gop as u64;
         let mut produced = true;
         {
             let ring = &mut ring;
@@ -840,10 +920,10 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
             }
         }
 
-        save_clip(cfg, shared, &ring, n, (w, h), fill.as_ref(), audio.as_ref().map(|a| &a.0));
+        save_clips(seen, cfg, shared, &ring, n, (w, h), fill.as_ref(), audio.as_ref().map(|a| &a.0));
     }
     // The user can ask for a clip at the same moment as for the end.
-    save_clip(cfg, shared, &ring, n, (w, h), fill.as_ref(), audio.as_ref().map(|a| &a.0));
+    save_clips(seen, cfg, shared, &ring, n, (w, h), fill.as_ref(), audio.as_ref().map(|a| &a.0));
 
     let secs = (qpc() - start) as f64 / freq as f64;
     let ms = |v: i64| v as f64 * 1000.0 / freq as f64;
@@ -930,11 +1010,11 @@ mod tests {
     #[test]
     #[ignore]
     fn save_at_the_end() {
-        let folder = std::env::temp_dir().join(format!("openclip-end-{}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("reika-end-{}", std::process::id()));
         for disk in [false, true] {
             let cfg = Config {
                 fps: 60, clip_seconds: 5, rc: RateControl::Quality(70), quality: Some(70), height: 0, folder: folder.clone(), desktop_audio: true, mic: false,
-                sound_device: String::new(), mic_device: String::new(), disk, test: false, probe: 0, trim: false, no_fill: false, no_direct: false, no_shader: false,
+                sound_device: String::new(), mic_device: String::new(), disk, test: false, probe: 0, trim: false, no_fill: false, no_direct: false, no_shader: false, game: false,
             };
             let shared = Shared::new();
             *shared.name.lock().unwrap() = Naming { pattern: "same".into(), date: 0, folders: false };
@@ -943,11 +1023,11 @@ mod tests {
             while shared.filled.load(Ordering::Relaxed) < 2000 {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            shared.save.store(5, Ordering::Relaxed);
-            while shared.save.load(Ordering::Relaxed) > 0 {
+            shared.ask(Request::last(5));
+            while !shared.save.lock().unwrap().is_empty() {
                 std::thread::yield_now();
             }
-            shared.save.store(5, Ordering::Relaxed);
+            shared.ask(Request::last(5));
             shared.quit.store(true, Ordering::Relaxed);
             t.join().unwrap();
             wait_for_saves(std::time::Duration::from_secs(20));
@@ -963,6 +1043,153 @@ mod tests {
             assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
             std::fs::remove_dir_all(&folder).unwrap();
         }
+    }
+
+    /// Records the screen for 6 s. An automatic clip of the middle does not have the last seconds, also not in its sound.
+    #[test]
+    #[ignore]
+    fn save_the_middle() {
+        let folder = std::env::temp_dir().join(format!("reika-middle-{}", std::process::id()));
+        let cfg = Config {
+            fps: 60, clip_seconds: 10, rc: RateControl::Quality(70), quality: Some(70), height: 0, folder: folder.clone(), desktop_audio: true, mic: false,
+            sound_device: String::new(), mic_device: String::new(), disk: false, test: false, probe: 0, trim: false, no_fill: false, no_direct: false, no_shader: false, game: false,
+        };
+        let shared = Shared::new();
+        let s = shared.clone();
+        let t = std::thread::spawn(move || run(cfg, s));
+        while shared.filled.load(Ordering::Relaxed) < 6000 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        shared.ask(Request { made: Instant::now(), start: 3000, end: 2000, kills: vec![2500] });
+        while shared.saves_done.load(Ordering::Relaxed) == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        shared.quit.store(true, Ordering::Relaxed);
+        t.join().unwrap();
+        let clip = std::fs::read_dir(&folder).unwrap().next().unwrap().unwrap().path();
+        let len = unsafe { crate::media::seconds(&clip) }.unwrap();
+        let kills = crate::games::kills(&clip);
+        println!("{}: {len:.2} s, kills at {kills:?}", clip.display());
+        // The kill is half a second before the end.
+        assert!(kills.len() == 1 && (len - kills[0] - 0.5).abs() < 0.06);
+        // One second, and up to two more because a clip starts at a keyframe.
+        assert!(len > 0.9 && len < 3.2);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// The window in front plays the game for some seconds, then it is "behind another window". Needs a large window in front.
+    #[test]
+    #[ignore]
+    fn save_only_the_game() {
+        let folder = std::env::temp_dir().join(format!("reika-game-{}", std::process::id()));
+        let cfg = Config {
+            fps: 60, clip_seconds: 20, rc: RateControl::Quality(70), quality: Some(70), height: 0, folder: folder.clone(), desktop_audio: false, mic: false,
+            sound_device: String::new(), mic_device: String::new(), disk: false, test: false, probe: 0, trim: false, no_fill: false, no_direct: false, no_shader: false, game: true,
+        };
+        let shared = Shared::new();
+        let front = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+        *shared.screen.lock().unwrap() = unsafe { crate::screens::of(front) };
+        let s = shared.clone();
+        let t = std::thread::spawn(move || run(cfg, s));
+        let wait = |ms: u32| while shared.filled.load(Ordering::Relaxed) < ms { std::thread::sleep(std::time::Duration::from_millis(10)) };
+        let mut nr = 0;
+        let mut ask = |seconds: u32| {
+            shared.ask(Request::last(seconds));
+            nr += 1;
+            while shared.saves_done.load(Ordering::Relaxed) < nr {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            RESULTS.lock().unwrap().pop_front().unwrap().map(|p| unsafe { crate::media::seconds(&p) }.unwrap())
+        };
+        wait(3000);
+        let before = ask(20);
+        shared.window.store(front.0 as isize, Ordering::Relaxed);
+        wait(6000);
+        let game = ask(20);
+        // Any other number is a window that is not in front.
+        shared.window.store(1, Ordering::Relaxed);
+        wait(8000);
+        let (after, late) = (ask(1), ask(20));
+        shared.quit.store(true, Ordering::Relaxed);
+        t.join().unwrap();
+        println!("before the game: {before:?}, in the game: {game:?}, last second without it: {after:?}, all: {late:?}");
+        let _ = std::fs::remove_dir_all(&folder);
+        assert!(before.is_none() && after.is_none() && shared.no_game.load(Ordering::Relaxed));
+        // The black time before the game is not in the clip.
+        assert!(game.map_or(false, |s| s > 2.0 && s < 3.1) && late.map_or(false, |s| s > 4.0 && s < 5.3));
+    }
+
+    #[test]
+    fn clips_need_a_game() {
+        assert_eq!(with_game(100, 400, None), Some(100));
+        assert_eq!(with_game(100, 400, Some((0, 390))), Some(100));
+        // The game started in the clip, or it went away in it.
+        assert_eq!(with_game(100, 400, Some((250, 399))), Some(250));
+        assert_eq!(with_game(100, 400, Some((0, 120))), Some(100));
+        // Never, long ago, or only after the clip.
+        assert_eq!([(u64::MAX, 0), (0, 99), (400, 420)].map(|s| with_game(100, 400, Some(s))), [None; 3]);
+    }
+
+    /// Plays the sound of the key and records it. It is not in the clip of that key, but in the next one.
+    #[test]
+    #[ignore]
+    fn save_without_the_sound_of_the_key() {
+        let folder = std::env::temp_dir().join(format!("reika-key-{}", std::process::id()));
+        let cfg = Config {
+            fps: 60, clip_seconds: 10, rc: RateControl::Quality(70), quality: Some(70), height: 0, folder: folder.clone(), desktop_audio: true, mic: false,
+            sound_device: String::new(), mic_device: String::new(), disk: false, test: false, probe: 0, trim: false, no_fill: false, no_direct: false, no_shader: false, game: false,
+        };
+        let shared = Shared::new();
+        let s = shared.clone();
+        let t = std::thread::spawn(move || run(cfg, s));
+        while shared.filled.load(Ordering::Relaxed) < 4000 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // Another test can leave its results.
+        RESULTS.lock().unwrap().clear();
+        let mut found = vec![];
+        for nr in 1..3 {
+            let r = Request::last(2);
+            if nr == 1 {
+                crate::sound::play(true, false);
+            }
+            shared.ask(r);
+            while shared.saves_done.load(Ordering::Relaxed) < nr {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let clip = RESULTS.lock().unwrap().pop_front().unwrap().unwrap();
+            // The last second.
+            let sound = unsafe { crate::media::seconds(&clip).and_then(|len| crate::media::pcm(&clip, len - 1.0, len)) }.unwrap();
+            let one: Vec<f32> = sound.chunks_exact(2).map(|s| (s[0] + s[1]) / 2.0).collect();
+            let (at, like) = crate::sound::find(&one);
+            println!("clip {nr}: {like:.2} like the sound of the key, {} ms after the start of the last second", at / 48);
+            found.push(like);
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        shared.quit.store(true, Ordering::Relaxed);
+        t.join().unwrap();
+
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert!(found[0] < 0.6 && found[1] > 0.8);
+    }
+
+    #[test]
+    fn a_request_in_frames() {
+        // 60 fps, frame 6000 is next: 10 s ago is frame 5400, also when the recorder sees the request 0.5 s later.
+        assert_eq!(Request::frame(10_000, 0, 6000, 60), 5400);
+        assert_eq!(Request::frame(10_000, 500, 6030, 60), 5400);
+        assert_eq!((Request::frame(0, 0, 6000, 60), Request::frame(200_000, 0, 6000, 60)), (6000, 0));
+    }
+
+    #[test]
+    fn a_key_and_an_automatic_clip_are_two_clips() {
+        let s = Shared::new();
+        s.ask(Request::last(30));
+        s.ask(Request { made: Instant::now(), start: 20_000, end: 5000, kills: vec![17_000, 9000] });
+        s.ask(Request::last(60));
+        s.ask(Request::last(15));
+        let all: Vec<(u64, u64, usize)> = s.save.lock().unwrap().iter().map(|r| (r.start, r.end, r.kills.len())).collect();
+        assert_eq!(all, [(60_000, 0, 0), (20_000, 5000, 2)]);
     }
 
     /// A short clip starts at the last keyframe before its start, not at the start of the buffer.

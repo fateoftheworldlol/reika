@@ -1,5 +1,5 @@
 //! The storage limit: when all clips need more than the user wants, the oldest ones go to the recycle bin.
-//! It is its own process (`openclip.exe --tidy`) after a save, so the recorder does not wait for the disk.
+//! It is its own process (`reika.exe --tidy`) after a save, so the recorder does not wait for the disk.
 
 use crate::media::{self, Clip};
 use crate::settings::Settings;
@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 pub const LIMITS: [(u32, &str); 5] = [(0, "Off"), (20, "20 GB"), (50, "50 GB"), (100, "100 GB"), (250, "250 GB")];
 
-/// Only files that OpenClip made can go: the folder can have other videos too.
+/// Only files that Reika made can go: the folder can have other videos too.
 fn ours(p: &Path) -> bool {
     // A drive without NTFS has no labels. The file itself tells it too.
     crate::games::label(p).is_some() || crate::cut::is_ours(p)

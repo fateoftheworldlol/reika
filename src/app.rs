@@ -6,6 +6,7 @@ use crate::film;
 use crate::recorder::{self, Config, Shared, STATE_RECORDING, WM_APP_SAVED};
 use crate::settings::Settings;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -18,7 +19,7 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const WM_APP_TRAY: u32 = WM_APP + 1;
-/// The settings window posts this after it changed `openclip.ini`.
+/// The settings window posts this after it changed `reika.ini`.
 pub const WM_APP_RELOAD: u32 = WM_APP + 3;
 /// The settings window asks for the state. The answer is 1 + the recorder state.
 pub const WM_APP_STATUS: u32 = WM_APP + 4;
@@ -36,8 +37,8 @@ pub const WM_APP_COMMAND: u32 = WM_APP + 8;
 /// 4 = the technical values, which come as `WM_COPYDATA` to the window in lParam,
 /// 5 = ms of the recording and one more (0 = there is none), 6 = 1 when another program has the key for it.
 pub const WM_APP_INFO: u32 = WM_APP + 9;
-pub const WINDOW_CLASS: PCWSTR = w!("openclip_main");
-pub const UI_CLASS: PCWSTR = w!("openclip_ui");
+pub const WINDOW_CLASS: PCWSTR = w!("reika_main");
+pub const UI_CLASS: PCWSTR = w!("reika_ui");
 /// The answer to `WM_APP_STATUS` while the recorder is paused.
 pub const PAUSED: isize = 4;
 
@@ -169,8 +170,8 @@ unsafe fn tell(what: usize) {
 }
 
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-/// Not "OpenClip": the older program in the `clip` project uses that name, and names here ignore upper case.
-const RUN_NAME: PCWSTR = w!("OpenClip Recorder");
+/// The installer writes this too: see setup.rs.
+const RUN_NAME: PCWSTR = w!("Reika");
 
 pub unsafe fn autostart_is_on() -> bool {
     let mut key = HKEY::default();
@@ -198,12 +199,54 @@ pub unsafe fn set_autostart(on: bool) {
     let _ = RegCloseKey(key);
 }
 
+const OLD_RUN: PCWSTR = w!("OpenClip Recorder");
+
+/// The recorder of OpenClip, as this program was called before, when it runs.
+unsafe fn old_running() -> Option<(HWND, PathBuf)> {
+    let h = FindWindowW(w!("openclip_main"), None).ok()?;
+    let mut pid = 0;
+    GetWindowThreadProcessId(h, Some(&mut pid));
+    Some((h, crate::games::exe_of(pid)?.into()))
+}
+
+/// The file of OpenClip that starts with Windows.
+unsafe fn old_start() -> Option<PathBuf> {
+    let (mut b, mut n) = ([0u16; 1024], 2048u32);
+    RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, OLD_RUN, RRF_RT_REG_SZ, None, Some(b.as_mut_ptr() as *mut _), Some(&mut n)).ok().ok()?;
+    let s = String::from_utf16_lossy(&b[..b.iter().position(|c| *c == 0).unwrap_or(0)]);
+    Some(s.trim_matches('"').into())
+}
+
+/// OpenClip on this PC. The installer offers to replace it.
+pub unsafe fn old_program() -> Option<PathBuf> {
+    old_running().map(|o| o.1).or_else(|| old_start()).filter(|p| p.is_file())
+}
+
+/// End this OpenClip, and start it with Windows no more: two of them must not record at the same time.
+/// True when it did start with Windows.
+pub unsafe fn replace_old(old: &Path) -> bool {
+    let same = |p: PathBuf| p.as_os_str().eq_ignore_ascii_case(old);
+    let find = || old_running().filter(|o| same(o.1.clone()));
+    if let Some((h, _)) = find() {
+        let _ = PostMessageW(h, WM_APP_COMMAND, WPARAM(CMD_QUIT), LPARAM(0));
+        let t = std::time::Instant::now();
+        // It can be in the middle of a save.
+        while find().is_some() && t.elapsed() < LAST_SAVE {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+    let on = old_start().map_or(false, same);
+    if on {
+        let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, OLD_RUN);
+    }
+    on
+}
 impl App {
     fn config(&self) -> Config {
         let s = &self.settings;
         Config {
             fps: s.fps,
-            clip_seconds: s.longest(),
+            clip_seconds: s.buffer(),
             rc: crate::encoder::RateControl::Quality(s.quality),
             quality: Some(s.quality),
             height: s.height,
@@ -219,6 +262,7 @@ impl App {
             no_fill: false,
             no_direct: false,
             no_shader: false,
+            game: !s.desktop,
         }
     }
 
@@ -239,8 +283,10 @@ impl App {
     /// `sure`: see `Follow::look`.
     unsafe fn aim(&mut self, sure: bool) {
         let game = self.watch.playing.as_ref().map_or(0, |g| g.window);
+        self.shared.window.store(game, Ordering::Relaxed);
         let auto = self.follow.look(self.watch.front(), game, sure);
-        let want = self.chosen.clone().unwrap_or(auto);
+        // Only the game: always the screen of its window. Without one the screen does not matter.
+        let want = if self.settings.desktop { self.chosen.clone().unwrap_or(auto) } else { crate::screens::shown(HWND(game as *mut _)).unwrap_or_default() };
         if want.is_empty() || want == self.screen_now {
             return;
         }
@@ -249,7 +295,7 @@ impl App {
         let other = self.sized != size(&want);
         crate::log::note(format!("Goes to screen {}", want.trim_start_matches(|c: char| !c.is_ascii_digit())));
         self.screen_now = want;
-        let again = other && (new_game || self.chosen.is_some()) && !self.paused;
+        let again = other && (new_game || (self.settings.desktop && self.chosen.is_some())) && !self.paused;
         // A recording must not end in the middle. It goes on with the size that it has.
         self.later |= again && self.filming();
         if again && !self.filming() {
@@ -298,7 +344,7 @@ impl App {
         });
     }
 
-    /// Tell Discord which game runs. Only while OpenClip records.
+    /// Tell Discord which game runs. Only while Reika records.
     unsafe fn tell_discord(&mut self) {
         if !self.settings.discord {
             (self.discord, self.playing) = (None, None);
@@ -351,6 +397,7 @@ impl App {
         self.shared.notify.store(self.hwnd.0 as isize, Ordering::Relaxed);
         *self.shared.name.lock().unwrap() = self.naming();
         *self.shared.screen.lock().unwrap() = self.screen_now.clone();
+        self.shared.window.store(self.watch.playing.as_ref().map_or(0, |g| g.window), Ordering::Relaxed);
         self.shared.mic_volume.store(self.settings.mic_volume, Ordering::Relaxed);
         // The main screen has its left upper corner at 0, 0.
         let now = &self.screen_now;
@@ -362,13 +409,13 @@ impl App {
 
     /// Which game is in front? Every two seconds, for the length of the buffer.
     unsafe fn look(&mut self) {
-        self.watch.look(self.settings.longest() as usize / 2);
+        self.watch.look(self.settings.buffer() as usize / 2);
         let game = self.watch.playing.as_ref().map(|g| g.name.clone());
         if game != self.noted {
             crate::log::note(game.as_ref().map_or("The game is closed".to_string(), |g| format!("Game: {g}")));
             self.noted = game;
         }
-        *self.shared.film_game.lock().unwrap() = self.watch.game(1);
+        *self.shared.film_game.lock().unwrap() = self.shown_game(1);
         self.aim(false);
         self.tell_discord();
     }
@@ -376,6 +423,16 @@ impl App {
     /// Save a clip with the length of key `i`.
     unsafe fn save(&mut self, i: usize) {
         let Some(k) = self.settings.keys().get(i).copied() else { return };
+        let r = recorder::Request::last(k.seconds);
+        // The sound says that the key works, so it does not wait for the file. The clip ends before it.
+        if self.settings.sound && !self.paused && self.shared.state.load(Ordering::Relaxed) != recorder::STATE_ERROR {
+            popup("pressed", None);
+        }
+        self.ask(r);
+    }
+
+    /// Save a clip.
+    unsafe fn ask(&mut self, r: recorder::Request) {
         if self.paused {
             return;
         }
@@ -386,8 +443,14 @@ impl App {
         }
         tell(2);
         self.look();
-        *self.shared.game.lock().unwrap() = self.watch.game(k.seconds as usize / 2);
-        self.shared.save.fetch_max(k.seconds, Ordering::Relaxed);
+        *self.shared.game.lock().unwrap() = self.shown_game(r.start as usize / 2000);
+        self.shared.ask(r);
+    }
+
+    /// The name of the game in the last looks. When only the game is recorded, it is in the picture also behind another window.
+    fn shown_game(&self, looks: usize) -> Option<String> {
+        let only = self.watch.playing.as_ref().filter(|_| !self.settings.desktop);
+        self.watch.game(looks).or_else(|| only.map(|g| g.name.clone()))
     }
 
     fn filming(&self) -> bool {
@@ -403,6 +466,11 @@ impl App {
                 self.pause();
             }
             self.look();
+            if !self.settings.desktop && self.watch.playing.is_none() {
+                crate::log::note("No recording: no game runs");
+                popup("nogame", None);
+                return tell(3);
+            }
             self.film_asked = true;
         }
         self.shared.film.store(on, Ordering::Relaxed);
@@ -473,9 +541,7 @@ impl App {
                 // Do not wait for a thread that hangs. It ends by itself when its call comes back.
                 self.shared.quit.store(true, Ordering::Relaxed);
                 self.thread = None;
-                if self.shared.save.swap(0, Ordering::Relaxed) > 0 {
-                    recorder::saved(&self.shared, None);
-                }
+                self.shared.refuse();
                 let guard = std::mem::take(&mut self.guard);
                 self.start_recorder();
                 self.guard = guard;
@@ -559,10 +625,10 @@ impl App {
             }
         }
         let mut tip = match self.settings.record().filter(|_| self.filming()) {
-            Some(k) => format!("OpenClip: recording. {} stops it.", k.name()),
-            None if self.filming() => "OpenClip: recording.".to_string(),
+            Some(k) => format!("Reika: recording. {} stops it.", k.name()),
+            None if self.filming() => "Reika: recording.".to_string(),
             None => format!(
-                "OpenClip: {}. {} saves a clip.",
+                "Reika: {}. {} saves a clip.",
                 if recording { "replay on" } else if self.paused { "paused" } else { "replay off" },
                 self.settings.hotkey_name()
             ),
@@ -636,7 +702,7 @@ impl App {
         }
     }
 
-    /// Read `openclip.ini` again. Start the recorder again only when a recorder setting changed.
+    /// Read `reika.ini` again. Start the recorder again only when a recorder setting changed.
     unsafe fn reload(&mut self) {
         let new = Settings::load();
         if new.unread || new == self.settings {
@@ -671,6 +737,7 @@ impl App {
             self.watch_mouse();
         }
         self.shared.mic_volume.store(self.settings.mic_volume, Ordering::Relaxed);
+        crate::auto::set(self.settings.auto, self.settings.auto_ranked, self.settings.auto_pictures);
         self.watch.set_own(&self.settings.games);
         *self.shared.name.lock().unwrap() = self.naming();
         if old.restarts(&self.settings) && !self.paused {
@@ -716,11 +783,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 app.tidy();
             }
             app.tray(NIM_MODIFY);
-            // The popup process also plays the sound.
-            if app.settings.popup || app.settings.sound {
+            // The popup process also plays the sound of a failure. A saved clip has none: its sound came with the key.
+            if app.settings.popup || (app.settings.sound && clip.is_none()) {
                 match clip {
                     Some(p) => popup("saved", Some(p.as_os_str())),
                     None if app.shared.state.load(Ordering::Relaxed) == recorder::STATE_ERROR => popup("stopped", None),
+                    None if app.shared.no_game.swap(false, Ordering::Relaxed) => popup("nogame", None),
                     None => popup("failed", None),
                 }
             }
@@ -750,6 +818,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             return LRESULT(v as isize + 1);
         }
         WM_APP_SAVE => app.save(0),
+        crate::auto::WM_APP_AUTO => {
+            let clips = std::mem::take(&mut *crate::auto::CLIPS.lock().unwrap());
+            clips.into_iter().for_each(|r| app.ask(r));
+        }
         // A screen is new, gone or turned.
         WM_DISPLAYCHANGE => {
             let all: Vec<String> = crate::screens::list().iter().map(|s| format!("{}: {} x {}, {} Hz", s.number(), s.at.2, s.at.3, s.hz)).collect();
@@ -810,7 +882,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             app.tray(NIM_DELETE);
             app.stop_recorder();
             recorder::wait_for_saves(LAST_SAVE);
-            crate::log::note("OpenClip ends");
+            crate::log::note("Reika ends");
             PostQuitMessage(0);
         }
         _ => {
@@ -863,8 +935,8 @@ pub fn run(again: bool, paused: bool) {
     }));
     unsafe {
         windows::Win32::System::Diagnostics::Debug::SetUnhandledExceptionFilter(Some(crashed));
-        // Only one OpenClip can record at a time.
-        let mutex = CreateMutexW(None, true, w!("openclip_single_instance"));
+        // Only one Reika can record at a time.
+        let mutex = CreateMutexW(None, true, w!("reika_single_instance"));
         if GetLastError() == ERROR_ALREADY_EXISTS {
             // After "Quit", the old program needs a moment to end. "Start" must work in that moment too.
             let ends = FindWindowW(WINDOW_CLASS, None).is_err();
@@ -873,6 +945,13 @@ pub fn run(again: bool, paused: bool) {
                 return;
             }
         }
+        // OpenClip in the same folder: go on with its settings.
+        if let Some(old) = exe().ok().map(|e| e.with_file_name("openclip.exe")) {
+            if replace_old(&old) {
+                set_autostart(true);
+            }
+            Settings::adopt(&old.with_file_name(""), &old.with_file_name(""));
+        }
         let settings = Settings::load();
         if !Settings::path().exists() {
             let _ = settings.save();
@@ -880,7 +959,7 @@ pub fn run(again: bool, paused: bool) {
         let instance: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
         let class = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: instance, lpszClassName: WINDOW_CLASS, ..Default::default() };
         RegisterClassW(&class);
-        let Ok(hwnd) = CreateWindowExW(WINDOW_EX_STYLE(0), WINDOW_CLASS, w!("OpenClip"), WS_OVERLAPPED, 0, 0, 0, 0, None, None, instance, None)
+        let Ok(hwnd) = CreateWindowExW(WINDOW_EX_STYLE(0), WINDOW_CLASS, w!("Reika"), WS_OVERLAPPED, 0, 0, 0, 0, None, None, instance, None)
         else {
             return;
         };
@@ -916,8 +995,9 @@ pub fn run(again: bool, paused: bool) {
         });
         APP = Box::into_raw(app);
         let app = &mut *APP;
-        crate::log::begin(if again { "OpenClip starts again after a crash" } else if paused { "OpenClip starts and stays paused" } else { "OpenClip starts" }, &app.settings);
+        crate::log::begin(if again { "Reika starts again after a crash" } else if paused { "Reika starts and stays paused" } else { "Reika starts" }, &app.settings);
         app.watch.set_own(&app.settings.games);
+        crate::auto::set(app.settings.auto, app.settings.auto_ranked, app.settings.auto_pictures);
         app.find_screen();
         let main = || crate::screens::list().into_iter().find(|s| (s.at.0, s.at.1) == (0, 0)).map(|s| s.name);
         app.screen_now = app.chosen.clone().or_else(main).unwrap_or_default();
@@ -928,6 +1008,7 @@ pub fn run(again: bool, paused: bool) {
         app.register_keys(u32::MAX);
         app.register_record();
         app.watch_mouse();
+        crate::auto::start(app.hwnd.0 as isize);
         // Also when the recorder does not start now.
         app.shared.notify.store(app.hwnd.0 as isize, Ordering::Relaxed);
         film::rescue_later(app.settings.folder.clone(), app.naming(), app.shared.clone());

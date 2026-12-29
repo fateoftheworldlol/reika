@@ -22,9 +22,12 @@ fn entry(out: &mut Vec<u8>, kind: u16, id: u16, data: &[u8]) {
 
 fn main() {
     let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
-    println!("cargo:rerun-if-changed=openclip.manifest");
+    println!("cargo:rerun-if-changed=reika.manifest");
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu") {
+        return gnu(&dir);
+    }
     println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
-    println!("cargo:rustc-link-arg-bins=/MANIFESTINPUT:{dir}\\openclip.manifest");
+    println!("cargo:rustc-link-arg-bins=/MANIFESTINPUT:{dir}\\reika.manifest");
 
     // A resource file starts with an empty entry.
     let mut res = vec![0, 0, 0, 0, 32, 0, 0, 0, 0xff, 0xff, 0, 0, 0xff, 0xff, 0, 0];
@@ -53,4 +56,22 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{dll}.dll");
     }
     println!("cargo:rustc-link-arg-bins=delayimp.lib");
+}
+
+/// The same manifest and icons for the MinGW compiler. It has no delayed loading of libraries.
+fn gnu(dir: &str) {
+    let out = std::env::var("OUT_DIR").unwrap();
+    let mut rc = String::from("1 24 \"reika.manifest\"\n");
+    for (i, name) in ICONS.iter().enumerate() {
+        println!("cargo:rerun-if-changed={dir}/assets/{name}.ico");
+        rc += &format!("{} ICON \"assets/{name}.ico\"\n", i + 1);
+    }
+    std::fs::write(format!("{out}/icons.rc"), rc).unwrap();
+    let ok = std::process::Command::new("x86_64-w64-mingw32-windres")
+        .args(["-I", dir, "-O", "coff", "-i", &format!("{out}/icons.rc"), "-o", &format!("{out}/icons.o")])
+        .current_dir(dir)
+        .status()
+        .unwrap();
+    assert!(ok.success());
+    println!("cargo:rustc-link-arg-bins={out}/icons.o");
 }

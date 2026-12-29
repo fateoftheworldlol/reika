@@ -5,7 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use windows::core::{w, Interface, Result, PCWSTR};
 use windows::Foundation::Numerics::Matrix3x2;
-use windows::Win32::Foundation::{GENERIC_WRITE, HWND};
+use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, HWND};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
@@ -18,8 +18,9 @@ use windows::Win32::UI::WindowsAndMessaging::HICON;
 #[derive(Clone, Copy, PartialEq)]
 pub struct C(pub u32, pub f32);
 
-pub const FRAME: C = C(0x080808, 1.0);
-pub const PANEL: C = C(0x111111, 1.0);
+/// Pitch black, both the window and its main panel.
+pub const FRAME: C = C(0, 1.0);
+pub const PANEL: C = C(0, 1.0);
 pub const WELL: C = C(0x090909, 1.0);
 pub const TEXT: C = C(0xf2f2f2, 1.0);
 pub const SUB: C = C(0x9a9a9a, 1.0);
@@ -29,6 +30,8 @@ pub const INK: C = C(0x0a0a0a, 1.0);
 
 /// Errors only: something did not work.
 pub const RED: C = C(0xff5c55, 1.0);
+/// The marks of the kills on the time bar.
+pub const TEAL: C = C(0x2fd9cb, 1.0);
 
 /// The colour between `a` (k = 0) and `b` (k = 1).
 pub fn mix(a: C, b: C, k: f32) -> C {
@@ -89,7 +92,7 @@ impl R {
     pub fn bottom(&self) -> f32 {
         self.y + self.h
     }
-    fn d2(&self) -> D2D_RECT_F {
+    pub(crate) fn d2(&self) -> D2D_RECT_F {
         D2D_RECT_F { left: self.x, top: self.y, right: self.x + self.w, bottom: self.y + self.h }
     }
 }
@@ -114,6 +117,51 @@ pub struct Img {
     pub w: u32,
     pub h: u32,
     pub px: Vec<u8>,
+}
+
+/// Read a picture file. It gets at most `most` pixels at its long side.
+pub unsafe fn open_picture(path: &std::path::Path, most: u32) -> Result<Img> {
+    let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+    let name = crate::app::wide(&path.display().to_string());
+    let frame = wic.CreateDecoderFromFilename(PCWSTR(name.as_ptr()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?.GetFrame(0)?;
+    let (mut w, mut h) = (0, 0);
+    frame.GetSize(&mut w, &mut h)?;
+    let k = (most as f32 / w.max(h).max(1) as f32).min(1.0);
+    let small = |v: u32| ((v as f32 * k) as u32).max(1);
+    let s = wic.CreateBitmapScaler()?;
+    s.Initialize(&frame, small(w), small(h), WICBitmapInterpolationModeFant)?;
+    let mut bmp = WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &s)?;
+    // A phone writes how it was held into the picture (EXIF).
+    let mut held = windows::core::PROPVARIANT::default();
+    let read = frame.GetMetadataQueryReader().and_then(|m| m.GetMetadataByName(w!("/app1/ifd/{ushort=274}"), &mut held));
+    let turn = match read.ok().and_then(|_| u16::try_from(&held).ok()) {
+        Some(3) => Some(WICBitmapTransformRotate180),
+        Some(6) => Some(WICBitmapTransformRotate90),
+        Some(8) => Some(WICBitmapTransformRotate270),
+        _ => None,
+    };
+    if let Some(t) = turn {
+        // From memory: to turn a file directly reads it many times.
+        let all = wic.CreateBitmapFromSource(&bmp, WICBitmapCacheOnLoad)?;
+        let r = wic.CreateBitmapFlipRotator()?;
+        r.Initialize(&all, t)?;
+        bmp = r.cast()?;
+    }
+    bmp.GetSize(&mut w, &mut h)?;
+    let mut px = vec![0; (w * h * 4) as usize];
+    bmp.CopyPixels(std::ptr::null(), w * 4, &mut px)?;
+    Ok(Img { w, h, px })
+}
+
+/// How much of a background picture is visible behind text, 0 to 1. A bright picture gets darker than a dark one.
+pub fn visible(px: &[u8]) -> f32 {
+    let mut n = [0u32; 256];
+    px.chunks_exact(4).step_by(13).for_each(|p| n[(p[0] as usize * 7 + p[1] as usize * 72 + p[2] as usize * 21) / 100] += 1);
+    let all: u32 = n.iter().sum();
+    // The bright parts count, but not some single pixels.
+    let mut sum = 0;
+    let level = n.iter().position(|v| { sum += v; sum * 50 >= all * 49 }).unwrap_or(255);
+    (38.0 / level.max(1) as f32).min(0.4)
 }
 
 pub struct Gfx {
@@ -290,7 +338,6 @@ pub struct Surface {
     pub rt: ID2D1RenderTarget,
     pub hwnd_rt: Option<ID2D1HwndRenderTarget>,
     brush: ID2D1SolidColorBrush,
-    grain: ID2D1BitmapBrush,
     bitmaps: RefCell<HashMap<String, ID2D1Bitmap>>,
     /// The image that is on its way to the graphics card, and how many of its lines are there.
     coming: RefCell<Option<(String, ID2D1Bitmap, u32)>>,
@@ -302,46 +349,14 @@ pub struct Surface {
     alpha: Cell<f32>,
     /// The last picture of the window, for a soft change to the next one.
     old: RefCell<Option<ID2D1Bitmap>>,
+    /// The finished window without the snow.
+    base: RefCell<Option<ID2D1Bitmap>>,
 }
 
 impl Surface {
     pub unsafe fn new(rt: ID2D1RenderTarget) -> Result<Surface> {
         let brush = rt.CreateSolidColorBrush(&cf(WHITE), None)?;
-        // Grain: fixed random dots, white and black, in a 256 pixel tile. One pixel stays one pixel at all scales.
-        const N: usize = 256;
-        let mut px = vec![0u8; N * N * 4];
-        let mut s = 0x9e3779b9u32;
-        for p in px.chunks_exact_mut(4) {
-            s ^= s << 13;
-            s ^= s >> 17;
-            s ^= s << 5;
-            let v = (s >> 8 & 255) as i32 - 128;
-            let a = (v.unsigned_abs() / 4) as u8;
-            let c = if v > 0 { a } else { 0 };
-            p.copy_from_slice(&[c, c, c, a]);
-        }
-        let (mut dx, mut dy) = (96.0, 96.0);
-        rt.GetDpi(&mut dx, &mut dy);
-        let tile = rt.CreateBitmap(
-            D2D_SIZE_U { width: N as u32, height: N as u32 },
-            Some(px.as_ptr() as *const _),
-            (N * 4) as u32,
-            &D2D1_BITMAP_PROPERTIES {
-                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
-                dpiX: dx,
-                dpiY: dy,
-            },
-        )?;
-        let grain = rt.CreateBitmapBrush(
-            &tile,
-            Some(&D2D1_BITMAP_BRUSH_PROPERTIES {
-                extendModeX: D2D1_EXTEND_MODE_WRAP,
-                extendModeY: D2D1_EXTEND_MODE_WRAP,
-                interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-            }),
-            None,
-        )?;
-        Ok(Surface { rt, hwnd_rt: None, brush, grain, bitmaps: Default::default(), coming: Default::default(), gradients: Default::default(), at: Cell::new((0.0, 0.0, 1.0)), alpha: Cell::new(1.0), old: Default::default() })
+        Ok(Surface { rt, hwnd_rt: None, brush, bitmaps: Default::default(), coming: Default::default(), gradients: Default::default(), at: Cell::new((0.0, 0.0, 1.0)), alpha: Cell::new(1.0), old: Default::default(), base: Default::default() })
     }
 
     pub unsafe fn for_window(g: &Gfx, hwnd: HWND, w: u32, h: u32, dpi: f32) -> Result<Surface> {
@@ -373,6 +388,28 @@ impl Surface {
 
     pub fn drop_old(&self) {
         *self.old.borrow_mut() = None;
+    }
+
+    /// Keep the finished window for the steps of the snow. The same memory is used again.
+    pub unsafe fn keep_base(&self) {
+        let mut b = self.base.borrow_mut();
+        let size = self.rt.GetPixelSize();
+        if b.as_ref().map_or(true, |b| { let s = b.GetPixelSize(); (s.width, s.height) != (size.width, size.height) }) {
+            let (mut dx, mut dy) = (96.0, 96.0);
+            self.rt.GetDpi(&mut dx, &mut dy);
+            *b = self.rt.CreateBitmap(size, None, 0, &D2D1_BITMAP_PROPERTIES { pixelFormat: self.rt.GetPixelFormat(), dpiX: dx, dpiY: dy }).ok();
+        }
+        if b.as_ref().map_or(false, |b| b.CopyFromRenderTarget(None, &self.rt, None).is_err()) {
+            *b = None;
+        }
+    }
+
+    pub fn drop_base(&self) {
+        *self.base.borrow_mut() = None;
+    }
+
+    pub fn has_base(&self) -> bool {
+        self.base.borrow().is_some()
     }
 
     pub fn canvas<'a>(&'a self, g: &'a Gfx) -> Canvas<'a> {
@@ -447,6 +484,13 @@ impl Canvas<'_> {
         }
     }
 
+    /// The window from `keep_base`.
+    pub unsafe fn base(&self, all: R) {
+        if let Some(b) = &*self.s.base.borrow() {
+            self.s.rt.DrawBitmap(b, Some(&all.d2()), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
+        }
+    }
+
     pub unsafe fn clear(&self, c: C) {
         self.s.rt.Clear(Some(&cf(c)));
     }
@@ -500,12 +544,6 @@ impl Canvas<'_> {
 
     pub unsafe fn ring(&self, b: R, rad: f32, c: C, width: f32) {
         self.s.rt.DrawRoundedRectangle(&rr(b, rad), self.b(c), width, None);
-    }
-
-    /// Only for the two backgrounds: the window frame and the main panel.
-    pub unsafe fn grain(&self, b: R, rad: f32, strength: f32) {
-        self.s.grain.SetOpacity(strength * self.s.alpha.get());
-        self.s.rt.FillRoundedRectangle(&rr(b, rad), &self.s.grain);
     }
 
     /// A soft shadow under a rounded shape, made of thin layers.
@@ -915,4 +953,44 @@ unsafe fn svg_path(f: &ID2D1Factory, d: &str) -> Result<ID2D1PathGeometry> {
     }
     sink.Close()?;
     Ok(geo)
+}
+
+#[cfg(test)]
+mod picture_tests {
+    use super::*;
+
+    #[test]
+    fn bright_pictures_get_darker() {
+        let grey = |v: u8| visible(&[v, v, v, 255].repeat(5000));
+        assert_eq!((grey(0), grey(60)), (0.4, 0.4));
+        // White ends as a dark grey, so the grey text on it stays readable.
+        assert!((255.0 * grey(255) - 38.0).abs() < 1.0 && grey(128) > grey(255));
+        // Some white pixels in a dark picture do not count.
+        let mut px = [20u8, 20, 20, 255].repeat(5000);
+        px[..40].fill(255);
+        assert_eq!(visible(&px), 0.4);
+    }
+
+    /// Write a picture, read it again with a smaller size, and read a file that is no picture.
+    #[test]
+    fn reads_pictures() {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+            let g = Gfx::new().unwrap();
+            let (bmp, s) = g.offscreen(400, 200, 1.0).unwrap();
+            s.rt.BeginDraw();
+            let c = s.canvas(&g);
+            c.clear(C(0xff0000, 1.0));
+            c.fill(r(200.0, 0.0, 200.0, 200.0), 0.0, C(0x0000ff, 1.0));
+            s.rt.EndDraw(None, None).unwrap();
+            let p = std::env::temp_dir().join(format!("reika-picture-{}.png", std::process::id()));
+            g.save_png(&bmp, &p).unwrap();
+            let i = open_picture(&p, 100).unwrap();
+            assert_eq!((i.w, i.h, &i.px[..4], &i.px[99 * 4..100 * 4]), (100, 50, &[0, 0, 255, 255][..], &[255, 0, 0, 255][..]));
+            assert_eq!(open_picture(&p, 9000).unwrap().w, 400);
+            std::fs::write(&p, "no picture").unwrap();
+            assert!(open_picture(&p, 100).is_err());
+            std::fs::remove_file(&p).unwrap();
+        }
+    }
 }

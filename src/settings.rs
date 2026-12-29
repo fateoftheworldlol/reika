@@ -1,4 +1,4 @@
-//! Settings. They are in the text file `openclip.ini` next to the program file.
+//! Settings. They are in the text file `reika.ini` next to the program file.
 //! No registry and no hidden folder: the program is portable.
 
 use std::path::PathBuf;
@@ -20,6 +20,26 @@ pub fn name_pattern(text: &str, on: [bool; 3]) -> String {
     v.extend(TOKENS.iter().zip(on).filter(|t| t.1).map(|t| t.0.to_string()));
     v.retain(|t| !t.is_empty());
     v.join(" ")
+}
+
+/// The title of a clip of a key.
+const UNTITLED: &str = "untitled";
+
+/// The pattern of a new clip with its title. An automatic clip has kills: "3K". A clip of a key is "untitled", or has the
+/// user's own text. The title is there and not the game: the library knows the game from the label of the clip.
+pub fn titled(pattern: &str, kills: usize) -> String {
+    let (own, [_, date, time]) = name_parts(pattern);
+    let title = match kills {
+        0 if !own.is_empty() => return pattern.to_string(),
+        0 => UNTITLED,
+        k => crate::killfeed::EVENTS[k.min(5) - 1],
+    };
+    name_pattern(title, [false, date, time])
+}
+
+/// Is this a title from `titled`? Then it is not the name of a game.
+pub fn is_title(t: &str) -> bool {
+    t == UNTITLED || crate::killfeed::EVENTS.contains(&t)
 }
 
 /// The forms of the date in clip names: the text in the settings file and the example in the window.
@@ -77,7 +97,7 @@ pub fn clip_name(pattern: &str, game: Option<&str>, t: SYSTEMTIME, date: u32) ->
     };
     let time = format!("{:02}-{:02}-{:02}", t.wHour, t.wMinute, t.wSecond);
     let n = file_name(&pattern.replace("{game}", game.unwrap_or(crate::games::DESKTOP)).replace("{date}", &date).replace("{time}", &time));
-    if n.is_empty() { format!("OpenClip {date} {time}") } else { n }
+    if n.is_empty() { format!("Reika {date} {time}") } else { n }
 }
 
 /// The Videos folder of this user. It can be on another drive.
@@ -187,12 +207,25 @@ pub struct Settings {
     pub discord_mb: u32,
     /// Ask GitHub for a new version, once per day.
     pub updates: bool,
-    /// Write what happens to `openclip-log.txt`. See log.rs.
+    /// Write what happens to `reika-log.txt`. See log.rs.
     pub log: bool,
     /// The new version that a popup told about.
     pub told: String,
     /// Games that the user added: the program and the name.
     pub games: Vec<(String, String)>,
+    /// Auto clip for Valorant: one bit for each of `killfeed::EVENTS`. 0 = off.
+    pub auto: u32,
+    pub auto_ranked: bool,
+    /// Record the whole desktop. Off = only the game.
+    pub desktop: bool,
+    /// Behind everything in the window: the picture of the user. Off = black.
+    pub backdrop: bool,
+    /// This picture. It stays when the background is black again.
+    pub picture: PathBuf,
+    /// Snow falls in the window.
+    pub snow: bool,
+    /// Keep pictures of what the detector sees.
+    pub auto_pictures: bool,
     /// The file is there, but nobody could read it. These are the defaults, and they must not replace it.
     pub unread: bool,
 }
@@ -201,6 +234,13 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             clip_seconds: 30,
+            auto: 0,
+            auto_ranked: true,
+            auto_pictures: false,
+            desktop: false,
+            backdrop: false,
+            picture: PathBuf::new(),
+            snow: true,
             fps: 60,
             height: 0,
             quality: 70,
@@ -210,7 +250,7 @@ impl Default for Settings {
             record_vk: 0x77,
             record_mods: 2,
             limit_gb: 0,
-            folder: videos().join("OpenClip"),
+            folder: videos().join("Reika"),
             desktop_audio: true,
             mic: false,
             sound_device: String::new(),
@@ -291,8 +331,22 @@ fn code_page(d: &[u8]) -> String {
 
 impl Settings {
     pub fn path() -> PathBuf {
-        let exe = crate::app::exe().unwrap_or_else(|_| PathBuf::from("openclip.exe"));
-        exe.with_file_name("openclip.ini")
+        let exe = crate::app::exe().unwrap_or_else(|_| PathBuf::from("reika.exe"));
+        exe.with_file_name("reika.ini")
+    }
+
+    /// The first start with the new name: take the files of OpenClip. The old ones stay.
+    pub fn adopt(from: &std::path::Path, to: &std::path::Path) {
+        if to.join("reika.ini").exists() {
+            return;
+        }
+        // The settings are the last one: after a failure in the middle, the next start tries again.
+        for f in ["-favorites.txt", "-games.txt", "-covers.txt", ".ini"] {
+            let (old, new) = (from.join(format!("openclip{f}")), to.join(format!("reika{f}")));
+            if old.exists() && !new.exists() {
+                let _ = std::fs::copy(old, new);
+            }
+        }
     }
 
     /// Read the file. A missing file or a bad value gives the default.
@@ -300,7 +354,7 @@ impl Settings {
         Self::load_from(&Self::path())
     }
 
-    fn load_from(path: &std::path::Path) -> Self {
+    pub fn load_from(path: &std::path::Path) -> Self {
         let mut s = Settings::default();
         let text = match read_text(path) {
             Ok(text) => text,
@@ -319,6 +373,13 @@ impl Settings {
             match (k, num) {
                 ("clip_seconds", Some(n)) => s.clip_seconds = n,
                 ("fps", Some(n)) => s.fps = n,
+                ("auto", Some(n)) => s.auto = n & 31,
+                ("auto_ranked", _) => s.auto_ranked = flag,
+                ("auto_pictures", _) => s.auto_pictures = flag,
+                ("desktop", _) => s.desktop = flag,
+                ("backdrop", _) => s.backdrop = flag,
+                ("picture", _) => s.picture = v.into(),
+                ("snow", _) => s.snow = flag,
                 ("height", Some(n)) => s.height = n,
                 ("quality", Some(n)) => s.quality = n,
                 ("hotkey_vk", Some(n)) => s.hotkey_vk = n,
@@ -375,7 +436,7 @@ impl Settings {
 
     /// Favorite clips: a text file with one path in each line.
     pub fn favorites_path() -> PathBuf {
-        Self::path().with_file_name("openclip-favorites.txt")
+        Self::path().with_file_name("reika-favorites.txt")
     }
 
     pub fn save(&self) -> std::io::Result<()> {
@@ -383,7 +444,14 @@ impl Settings {
             return Err(std::io::ErrorKind::PermissionDenied.into());
         }
         let text = format!(
-            "clip_seconds={}\r\nfps={}\r\nheight={}\r\nquality={}\r\nhotkey_vk={}\r\nhotkey_mods={}\r\n{}record_vk={}\r\nrecord_mods={}\r\nlimit_gb={}\r\nfolder={}\r\ndesktop_audio={}\r\nmic={}\r\nmic_volume={}\r\npopup={}\r\nsound={}\r\nvolume={}\r\nsort={}\r\nname={}\r\ncolumn={}\r\ndiscord_mb={}\r\nupdates={}\r\nlog={}\r\ntold={}\r\nscreen={}\r\nsound_device={}\r\nmic_device={}\r\ndisk={}\r\ncorner={}\r\ndate={}\r\nfolders={}\r\ndiscord={}\r\n{}",
+            "auto={}\r\nauto_ranked={}\r\nauto_pictures={}\r\ndesktop={}\r\nbackdrop={}\r\npicture={}\r\nsnow={}\r\nclip_seconds={}\r\nfps={}\r\nheight={}\r\nquality={}\r\nhotkey_vk={}\r\nhotkey_mods={}\r\n{}record_vk={}\r\nrecord_mods={}\r\nlimit_gb={}\r\nfolder={}\r\ndesktop_audio={}\r\nmic={}\r\nmic_volume={}\r\npopup={}\r\nsound={}\r\nvolume={}\r\nsort={}\r\nname={}\r\ncolumn={}\r\ndiscord_mb={}\r\nupdates={}\r\nlog={}\r\ntold={}\r\nscreen={}\r\nsound_device={}\r\nmic_device={}\r\ndisk={}\r\ncorner={}\r\ndate={}\r\nfolders={}\r\ndiscord={}\r\n{}",
+            self.auto,
+            self.auto_ranked as u32,
+            self.auto_pictures as u32,
+            self.desktop as u32,
+            self.backdrop as u32,
+            self.picture.display(),
+            self.snow as u32,
             self.clip_seconds,
             self.fps,
             self.height,
@@ -435,8 +503,10 @@ impl Settings {
         (a.updates, a.told, a.sort, a.column, a.log) = (new.updates, new.told.clone(), new.sort, new.column, new.log);
         (a.name, a.date, a.folders, a.corner) = (new.name.clone(), new.date, new.folders, new.corner);
         (a.discord, a.discord_mb, a.screen, a.games) = (new.discord, new.discord_mb, new.screen.clone(), new.games.clone());
+        (a.backdrop, a.picture, a.snow) = (new.backdrop, new.picture.clone(), new.snow);
         // The buffer depends only on the longest clip.
-        let same = a.longest() == new.longest();
+        (a.auto, a.auto_ranked, a.auto_pictures) = (new.auto, new.auto_ranked, new.auto_pictures);
+        let same = self.buffer() == new.buffer();
         a.set_keys(new.keys());
         a != *new || !same
     }
@@ -457,6 +527,11 @@ impl Settings {
     /// The buffer must hold the longest clip.
     pub fn longest(&self) -> u32 {
         self.keys().iter().map(|k| k.seconds).max().unwrap_or(30)
+    }
+
+    /// The length of the replay. Auto clip needs a whole round.
+    pub fn buffer(&self) -> u32 {
+        self.longest().max(if self.auto != 0 { crate::killfeed::LONGEST } else { 0 })
     }
 
     /// The main key as text.
@@ -512,7 +587,8 @@ mod tests {
             assert!(new != old, "the test changes nothing");
             old.restarts(&new)
         };
-        let yes: [&dyn Fn(&mut Settings); 10] = [
+        let yes: [&dyn Fn(&mut Settings); 11] = [
+            &|s| s.desktop = !s.desktop,
             &|s| s.fps = 30,
             &|s| s.height = 720,
             &|s| s.quality = 50,
@@ -524,7 +600,10 @@ mod tests {
             &|s| s.disk = !s.disk,
             &|s| s.clip_seconds = 600,
         ];
-        let no: [&dyn Fn(&mut Settings); 21] = [
+        let no: [&dyn Fn(&mut Settings); 24] = [
+            &|s| s.backdrop = !s.backdrop,
+            &|s| s.picture = "x.jpg".into(),
+            &|s| s.snow = !s.snow,
             &|s| s.discord_mb = 10,
             &|s| s.discord = !s.discord,
             &|s| s.hotkey_vk = 0x70,
@@ -558,9 +637,9 @@ mod tests {
     /// Editors write the file in different forms. And a file that nobody can read is not lost with the next save.
     #[test]
     fn all_forms_of_text() {
-        let dir = std::env::temp_dir().join(format!("openclip-text-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("reika-text-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
-        let p = dir.join("openclip.ini");
+        let p = dir.join("reika.ini");
         let t = "fps=30\r\nname=Caf\u{e9}\r\n";
         let wide = |b: fn(u16) -> [u8; 2]| "\u{feff}".encode_utf16().chain(t.encode_utf16()).flat_map(b).collect::<Vec<u8>>();
         for d in [t.as_bytes().to_vec(), [b"\xef\xbb\xbf", t.as_bytes()].concat(), wide(u16::to_le_bytes), wide(u16::to_be_bytes)] {
@@ -584,9 +663,9 @@ mod tests {
 
     #[test]
     fn unreadable_settings_keep_the_log_off() {
-        let dir = std::env::temp_dir().join(format!("openclip-settings-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("reika-settings-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
-        let p = dir.join("openclip.ini");
+        let p = dir.join("reika.ini");
         assert!(Settings::load_from(&p).log);
         assert!(!Settings::load_from(&dir).log);
         for (text, on) in [(&b"fps=60"[..], true), (b"log=0", false), (b"log=1", true), (b"log=0\n\xff", false)] {
@@ -602,7 +681,7 @@ mod tests {
         let t = SYSTEMTIME { wYear: 2026, wMonth: 12, wDay: 21, wHour: 9, wMinute: 5, wSecond: 7, ..Default::default() };
         assert_eq!(clip_name(NAME, Some("Counter-Strike: Global Offensive"), t, 0), "Counter-Strike Global Offensive 2026-12-21 09-05-07");
         assert_eq!(clip_name("{game}", None, t, 0), "Desktop");
-        assert_eq!(clip_name("?? ", None, t, 0), "OpenClip 2026-12-21 09-05-07");
+        assert_eq!(clip_name("?? ", None, t, 0), "Reika 2026-12-21 09-05-07");
         assert_eq!(clip_name("a/b  {time}.", None, t, 0), "ab 09-05-07");
         // The library finds the game in front of each form of the date.
         for (i, want) in ["2026-12-21", "21-12-2026", "12-21-2026", "20261221"].into_iter().enumerate() {
@@ -610,6 +689,17 @@ mod tests {
             assert_eq!(n, format!("Counter-Strike 2 {want} 09-05-07"));
             assert_eq!(crate::games::bare(&n).as_deref(), Some("Counter-Strike 2"), "{n}");
         }
+        // The titles. The library shows them without the date.
+        let full = |kills: usize| clip_name(&titled(NAME, kills), Some("VALORANT"), t, 0);
+        assert_eq!((full(0).as_str(), full(3).as_str()), ("untitled 2026-12-21 09-05-07", "3K 2026-12-21 09-05-07"));
+        for (kills, want) in ["untitled", "Kill", "2K", "3K", "4K", "Ace", "Ace"].into_iter().enumerate() {
+            assert_eq!(crate::games::bare(&full(kills)).as_deref(), Some(want));
+            assert!(is_title(want));
+        }
+        assert!(!is_title("VALORANT"));
+        // The parts that are off stay off, and the own text stays for the keys.
+        assert_eq!((titled("{game}", 4), titled("{game} {time}", 0)), ("4K".into(), "untitled {time}".into()));
+        assert_eq!((titled("My clip {game} {time}", 0), titled("My clip {game} {time}", 5)), ("My clip {game} {time}".into(), "Ace {time}".into()));
         assert_eq!(name_parts("{game}"), (String::new(), [true, false, false]));
         assert_eq!(name_parts("My  clip {time} x{date}"), ("My clip x".into(), [false, true, true]));
         assert_eq!(name_pattern("My: clip", [true, false, true]), "My clip {game} {time}");
@@ -659,5 +749,23 @@ mod tests {
         assert_eq!(s.keys(), rest);
         s.set_keys(vec![]);
         assert_eq!(s.keys(), rest);
+    }
+
+    /// The first start with the new name keeps the settings, and a later one does not take the old ones again.
+    #[test]
+    fn adopts_the_old_files() {
+        let dir = std::env::temp_dir().join(format!("reika-adopt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let read = |n: &str| std::fs::read_to_string(dir.join(n)).ok();
+        Settings::adopt(&dir, &dir);
+        assert_eq!(read("reika.ini"), None);
+        std::fs::write(dir.join("openclip.ini"), "fps=120").unwrap();
+        std::fs::write(dir.join("openclip-favorites.txt"), "a").unwrap();
+        Settings::adopt(&dir, &dir);
+        assert_eq!((read("reika.ini").as_deref(), read("reika-favorites.txt").as_deref(), read("openclip.ini").as_deref()), (Some("fps=120"), Some("a"), Some("fps=120")));
+        std::fs::write(dir.join("reika.ini"), "fps=60").unwrap();
+        Settings::adopt(&dir, &dir);
+        assert_eq!(read("reika.ini").as_deref(), Some("fps=60"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

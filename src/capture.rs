@@ -100,6 +100,26 @@ fn fit(src: (u32, u32), out: (u32, u32)) -> (u32, u32, u32, u32) {
     ((out.0 - size.0) / 2 & !1, (out.1 - size.1) / 2 & !1, size.0.max(2), size.1.max(2))
 }
 
+/// The part of a screen that a window covers: left, top, width, height on that screen. `at` is the left upper corner of the
+/// screen on the desktop. None: the window is on another screen, or so small that it is no game yet.
+fn part_of(r: RECT, at: (i32, i32), size: (u32, u32)) -> Option<(u32, u32, u32, u32)> {
+    let (l, t) = ((r.left - at.0).max(0), (r.top - at.1).max(0));
+    let (w, h) = ((r.right - at.0).min(size.0 as i32) - l, (r.bottom - at.1).min(size.1 as i32) - t);
+    (w * 6 >= size.0 as i32 && h * 6 >= size.1 as i32).then_some((l as u32, t as u32, w as u32, h as u32))
+}
+
+/// The same part in the image of the panel. `w` x `h` is the screen as the user sees it.
+fn part_on_panel(p: (u32, u32, u32, u32), w: u32, h: u32, turn: u32) -> RECT {
+    let (l, t, r, b) = (p.0, p.1, p.0 + p.2, p.1 + p.3);
+    let (left, top, right, bottom) = match turn {
+        1 => (t, w - r, b, w - l),
+        2 => (w - r, h - b, w - l, h - t),
+        3 => (h - b, l, h - t, r),
+        _ => (l, t, r, b),
+    };
+    RECT { left: left as i32, top: top as i32, right: right as i32, bottom: bottom as i32 }
+}
+
 /// The picture of a turned screen (`w` x `h`, as the user sees it) in the order of the panel. None = not turned.
 fn to_panel(px: &[u32], w: usize, h: usize, turn: u32) -> Option<Vec<u32>> {
     let (pw, ph) = if turn % 2 == 1 { (h, w) } else { (w, h) };
@@ -153,6 +173,9 @@ fn half(v: f32) -> u16 {
 /// Windows needs up to one screen picture for the next image after a release, and this time in addition.
 const HOLD_SPARE_MS: f64 = 1.8;
 
+/// After a switch back to the game, Windows can still show the other window for a moment.
+const SETTLE: std::time::Duration = std::time::Duration::from_millis(200);
+
 pub struct Capture {
     pub device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -192,6 +215,20 @@ pub struct Capture {
     pub target: String,
     /// The wanted screen is at another graphics card. This needs a new device and encoder.
     pub elsewhere: bool,
+    /// Record only this window. 0 = there is no game now. None = the whole screen.
+    pub game: Option<isize>,
+    /// There is no picture of the game: it is closed or minimized. Nothing else of the screen may get into a clip.
+    pub away: bool,
+    /// The game is behind another window, and this gives its picture.
+    behind: Option<crate::behind::Behind>,
+    /// Windows cannot do that for this window.
+    cannot: isize,
+    /// Since when the game is in front.
+    front: Option<std::time::Instant>,
+    /// The part of the screen that is recorded: left, top, width, height.
+    part: (u32, u32, u32, u32),
+    /// Cuts off what is next to the part.
+    edges: Option<ID3D11RasterizerState>,
     /// How the screen is turned: 0, or 1 to 3 for 90, 180 and 270 degrees.
     turn: u32,
     /// The size of the screen as the user sees it.
@@ -231,7 +268,7 @@ impl Capture {
                 card.as_ref(),
                 if card.is_some() { D3D_DRIVER_TYPE_UNKNOWN } else { D3D_DRIVER_TYPE_HARDWARE },
                 HMODULE::default(),
-                // No extra worker threads in Direct3D: OpenClip draws nothing, so they are idle.
+                // No extra worker threads in Direct3D: Reika draws nothing, so they are idle.
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT
                     | D3D11_CREATE_DEVICE_VIDEO_SUPPORT
                     | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS,
@@ -274,6 +311,13 @@ impl Capture {
                 vp: None,
                 target: target.into(),
                 elsewhere: false,
+                game: None,
+                away: false,
+                behind: None,
+                cannot: 0,
+                front: None,
+                part: (0, 0, 0, 0),
+                edges: None,
                 turn: 0,
                 src_w: 0,
                 src_h: 0,
@@ -295,6 +339,8 @@ impl Capture {
                 shape_buf: Vec::new(),
                 pixels: Vec::new(),
             };
+            let edges = D3D11_RASTERIZER_DESC { FillMode: D3D11_FILL_SOLID, CullMode: D3D11_CULL_BACK, DepthClipEnable: TRUE, ScissorEnable: TRUE, ..Default::default() };
+            c.device.CreateRasterizerState(&edges, Some(&mut c.edges))?;
             c.open()?;
         crate::stamp("screen duplication open");
             // The output size stays the same for the life of the encoder.
@@ -360,6 +406,7 @@ impl Capture {
                 self.prepare()?;
             }
         }
+        self.part = (0, 0, w, h);
         self.dupl = Some(dupl);
         Ok(())
     }
@@ -369,9 +416,78 @@ impl Capture {
         if self.turn % 2 == 1 { (self.src_h, self.src_w) } else { (self.src_w, self.src_h) }
     }
 
+    /// Look for the game. False: it is not in front, or not on this screen.
+    unsafe fn find_game(&mut self) -> bool {
+        let Some(game) = self.game else {
+            self.part = (0, 0, self.src_w, self.src_h);
+            return true;
+        };
+        let h = windows::Win32::Foundation::HWND(game as *mut _);
+        if game == 0 || windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() != h {
+            return false;
+        }
+        self.find_place(h)
+    }
+
+    /// Which part of the screen the window covers. False: it is minimized, or not on this screen.
+    unsafe fn find_place(&mut self, h: windows::Win32::Foundation::HWND) -> bool {
+        let part = crate::screens::inside(h).and_then(|r| part_of(r, (self.desk_x, self.desk_y), (self.src_w, self.src_h)));
+        self.part = part.unwrap_or(self.part);
+        part.is_some()
+    }
+
+    /// The game is not in front: get the picture of its window from Windows. It goes to its place in our copy of the
+    /// screen, so all the rest works as always. `start` = begin with it, if it does not run yet. True: a new picture.
+    unsafe fn look_behind(&mut self, wait_ms: u32, start: bool) -> bool {
+        let game = self.game.unwrap_or(0);
+        let h = windows::Win32::Foundation::HWND(game as *mut _);
+        let now = std::time::Instant::now();
+        if game != 0 && self.dupl.is_none() && now >= self.retry_at {
+            // The place of the screen on the desktop is necessary here too.
+            self.retry_at = now + std::time::Duration::from_millis(500);
+            let _ = self.open();
+        }
+        if self.behind.as_ref().map_or(false, |b| b.window != game) {
+            self.behind = None;
+        }
+        let can = game != 0 && game != self.cannot && self.dupl.is_some() && self.turn == 0 && self.find_place(h);
+        if can && start && self.behind.is_none() {
+            match crate::behind::Behind::new(&self.device, game, self.fps) {
+                Ok(b) => self.behind = Some(b),
+                Err(e) => {
+                    crate::log::note(format!("Windows gives no picture of the game while it is behind another window: {e}"));
+                    self.cannot = game;
+                }
+            }
+        }
+        if !can || self.behind.is_none() || self.ensure_held().is_err() {
+            self.behind = None;
+            self.away = true;
+            // The user can come back at any time.
+            std::thread::sleep(std::time::Duration::from_millis(wait_ms.min(100) as u64));
+            return false;
+        }
+        // The picture starts at the visible edge of the window, and it can have a frame and a title.
+        let mut edge = RECT::default();
+        let _ = windows::Win32::Graphics::Dwm::DwmGetWindowAttribute(h, windows::Win32::Graphics::Dwm::DWMWA_EXTENDED_FRAME_BOUNDS, &mut edge as *mut _ as *mut _, std::mem::size_of::<RECT>() as u32);
+        let (part, context, held) = (self.part, &self.context, self.held.as_ref().unwrap());
+        let (x, y) = ((self.desk_x + part.0 as i32 - edge.left).max(0) as u32, (self.desk_y + part.1 as i32 - edge.top).max(0) as u32);
+        let b = self.behind.as_mut().unwrap();
+        let new = b.next(wait_ms.min(100), |t| {
+            let mut d = D3D11_TEXTURE2D_DESC::default();
+            t.GetDesc(&mut d);
+            let from = D3D11_BOX { left: x, top: y, front: 0, right: (x + part.2).min(d.Width), bottom: (y + part.3).min(d.Height), back: 1 };
+            if from.right > from.left && from.bottom > from.top {
+                context.CopySubresourceRegion(held, 0, part.0, part.1, 0, t, 0, Some(&from));
+            }
+        });
+        self.away = !b.works;
+        new
+    }
+
     /// Where the screen is in the picture: left, top, width, height. All are even.
     fn fit(&self) -> (u32, u32, u32, u32) {
-        fit((self.src_w, self.src_h), (self.out_w, self.out_h))
+        fit((self.part.2, self.part.3), (self.out_w, self.out_h))
     }
 
     unsafe fn prepare(&mut self) -> Result<()> {
@@ -582,6 +698,10 @@ impl Capture {
             self.device.CreateTexture2D(&desc, None, Some(&mut t))?;
             self.held = t;
             self.held_view = None;
+            // Black until the first image. Without a game it stays black.
+            let mut v = None;
+            self.device.CreateRenderTargetView(self.held.as_ref().unwrap(), None, Some(&mut v))?;
+            self.context.ClearRenderTargetView(v.as_ref().unwrap(), &[0.0, 0.0, 0.0, 1.0]);
         }
         if self.shader.is_none() && self.held_view.is_none() {
             self.held_view = Some(self.input_view(self.held.as_ref().unwrap())?);
@@ -637,6 +757,17 @@ impl Capture {
     /// None: only a black image before the first real one.
     fn grab_once(&mut self, wait_ms: u32) -> Option<bool> {
         unsafe {
+            if self.game.is_some() {
+                let there = self.find_game();
+                self.front = if there { self.front.or(Some(std::time::Instant::now())) } else { None };
+                if self.front.map_or(true, |t| t.elapsed() < SETTLE) {
+                    self.release();
+                    // The next picture of the screen counts as the first one, also when nothing moves there.
+                    self.fresh = true;
+                    return Some(self.look_behind(wait_ms, !there));
+                }
+                (self.away, self.behind) = (false, None);
+            }
             if self.dupl.is_none() {
                 // Capture was lost (UAC prompt, lock screen, mode change). Try again twice a second.
                 let now = std::time::Instant::now();
@@ -664,7 +795,11 @@ impl Capture {
             match dupl.AcquireNextFrame(wait_ms, &mut info, &mut res) {
                 Ok(()) => {
                     let mut changed = false;
-                    let tex = res.and_then(|r| r.cast::<ID3D11Texture2D>().ok());
+                    let mut tex = res.and_then(|r| r.cast::<ID3D11Texture2D>().ok());
+                    // The user can have left the game during the wait. Then this image shows something else.
+                    if !self.find_game() {
+                        (self.away, self.front, tex) = (true, None, None);
+                    }
                     // LastPresentTime is 0 when only the mouse pointer moved.
                     if let Some(tex) = tex {
                         if info.LastPresentTime != 0 {
@@ -702,6 +837,12 @@ impl Capture {
                         let _ = self.update_shape(&dupl, info.PointerShapeBufferSize);
                         changed = true;
                     }
+                    if self.away {
+                        let _ = dupl.ReleaseFrame();
+                        // The next look at the game needs a picture, also when nothing moves there.
+                        self.fresh = true;
+                        return Some(false);
+                    }
                     if self.fresh {
                         let _ = dupl.ReleaseFrame();
                         self.desk = None;
@@ -725,6 +866,10 @@ impl Capture {
                 Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
                     // Windows gives no first image while the screen is fully still.
                     // Then take one screenshot. Without it the clip is black until the screen changes.
+                    if !self.find_game() {
+                        (self.away, self.front) = (true, None);
+                        return Some(false);
+                    }
                     if self.fresh && self.screenshot().is_ok() {
                         self.fresh = false;
                         self.shots += 1;
@@ -817,18 +962,20 @@ impl Capture {
         let (w, h) = (self.src_w as f32, self.src_h as f32);
         let bars = (fit.2, fit.3) != (self.out_w, self.out_h);
         let on_screen = self.cur_x < self.src_w as i32 && self.cur_y < self.src_h as i32 && self.cur_x + self.cur_w > 0 && self.cur_y + self.cur_h > 0;
-        let pointer = sh.pointer.clone().filter(|_| self.cur_visible && on_screen);
+        let pointer = sh.pointer.clone().filter(|_| self.cur_visible && on_screen && self.behind.is_none());
 
         // The encoder uses the same context, so set everything each time.
         ctx.IASetInputLayout(None);
         ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-        ctx.RSSetState(None);
+        ctx.RSSetState(self.edges.as_ref());
         ctx.OMSetBlendState(None, None, u32::MAX);
         ctx.OMSetDepthStencilState(None, 0);
         ctx.PSSetSamplers(0, Some(&sh.samplers));
         ctx.PSSetShaderResources(0, Some(&[Some(input), pointer.clone()]));
         for (i, plane) in planes.iter().enumerate() {
-            let (pw, ph) = ((fit.2 >> i) as f32, (fit.3 >> i) as f32);
+            // The full screen is drawn so large that the recorded part fills its place. The rest is cut off.
+            let (kx, ky) = ((fit.2 >> i) as f32 / self.part.2 as f32, (fit.3 >> i) as f32 / self.part.3 as f32);
+            let (pw, ph) = (w * kx, h * ky);
             // One sample is the mean of up to 2 x 2 pixels. For a smaller picture take four samples.
             let step = w / pw;
             let mut taps = if step > 2.01 { [step / 4.0 / w, h / ph / 4.0 / h] } else { [0.0, 0.0] };
@@ -857,7 +1004,9 @@ impl Capture {
                 // Black, in the plane of the brightness and in the one of the colour.
                 ctx.ClearRenderTargetView(plane, &if i == 0 { [16.0 / 255.0, 0.0, 0.0, 0.0] } else { [128.0 / 255.0, 128.0 / 255.0, 0.0, 0.0] });
             }
-            let (left, top) = ((fit.0 >> i) as f32, (fit.1 >> i) as f32);
+            let place = RECT { left: (fit.0 >> i) as i32, top: (fit.1 >> i) as i32, right: (fit.0 + fit.2 >> i) as i32, bottom: (fit.1 + fit.3 >> i) as i32 };
+            ctx.RSSetScissorRects(Some(&[place]));
+            let (left, top) = (place.left as f32 - self.part.0 as f32 * kx, place.top as f32 - self.part.1 as f32 * ky);
             ctx.RSSetViewports(Some(&[D3D11_VIEWPORT { TopLeftX: left, TopLeftY: top, Width: pw, Height: ph, MaxDepth: 1.0, ..Default::default() }]));
             ctx.VSSetShader(&sh.vs[0], None);
             ctx.PSSetShader(&sh.ps[0][i], None);
@@ -934,20 +1083,23 @@ impl Capture {
             let vp = self.vp.as_ref().unwrap();
             let fit = self.fit();
             let place = RECT { left: fit.0 as i32, top: fit.1 as i32, right: (fit.0 + fit.2) as i32, bottom: (fit.1 + fit.3) as i32 };
+            let part = self.part;
+            self.vctx.VideoProcessorSetStreamSourceRect(vp, 0, true, Some(&part_on_panel(part, self.src_w, self.src_h, self.turn)));
             self.vctx.VideoProcessorSetStreamDestRect(vp, 0, true, Some(&place));
             self.vctx.VideoProcessorSetStreamRotation(vp, 0, self.turn > 0, D3D11_VIDEO_PROCESSOR_ROTATION(self.turn as i32));
             let mut streams = [stream, D3D11_VIDEO_PROCESSOR_STREAM::default()];
             let mut count = 1;
-            if let (true, Some(cv)) = (self.cur_visible, self.cur_view.as_ref()) {
-                // The part of the pointer that is on the screen.
-                let l = self.cur_x.max(0);
-                let t = self.cur_y.max(0);
-                let r = (self.cur_x + self.cur_w).min(self.src_w as i32);
-                let b = (self.cur_y + self.cur_h).min(self.src_h as i32);
+            if let (true, Some(cv)) = (self.cur_visible && self.behind.is_none(), self.cur_view.as_ref()) {
+                // The part of the pointer that is in the picture.
+                let (px, py, pw, ph) = (part.0 as i32, part.1 as i32, part.2 as i32, part.3 as i32);
+                let l = self.cur_x.max(px);
+                let t = self.cur_y.max(py);
+                let r = (self.cur_x + self.cur_w).min(px + pw);
+                let b = (self.cur_y + self.cur_h).min(py + ph);
                 if r > l && b > t {
                     let src = RECT { left: l - self.cur_x, top: t - self.cur_y, right: r - self.cur_x, bottom: b - self.cur_y };
-                    let sx = |v: i32| place.left + v * fit.2 as i32 / self.src_w as i32;
-                    let sy = |v: i32| place.top + v * fit.3 as i32 / self.src_h as i32;
+                    let sx = |v: i32| place.left + (v - px) * fit.2 as i32 / pw;
+                    let sy = |v: i32| place.top + (v - py) * fit.3 as i32 / ph;
                     let dst = RECT { left: sx(l), top: sy(t), right: sx(r).min(self.out_w as i32), bottom: sy(b).min(self.out_h as i32) };
                     if dst.right > dst.left && dst.bottom > dst.top {
                         self.vctx.VideoProcessorSetStreamSourceRect(vp, 1, true, Some(&src));
@@ -1216,6 +1368,136 @@ mod tests {
         }
     }
 
+    /// Only the window of the game is in the picture, with the pointer at its place. Around it all is white.
+    #[test]
+    #[ignore]
+    fn a_window_is_cut_out() {
+        unsafe {
+            for shader in [true, false] {
+                let mut c = Capture::new(60, 0, shader, "").unwrap();
+                c.ensure_held().unwrap();
+                let (w, h) = (c.src_w as usize, c.src_h as usize);
+                // Half of the screen, so the shape is the same. Its four quarters have their own grey.
+                let (l, t, pw, ph) = (w / 4 + 7, h / 4 + 5, w / 2, h / 2);
+                let greys = [40u8, 90, 140, 190];
+                let desk: Vec<[u8; 4]> = (0..w * h)
+                    .map(|i| {
+                        let (x, y) = ((i % w).wrapping_sub(l), (i / w).wrapping_sub(t));
+                        let g = if x < pw && y < ph { greys[x * 2 / pw + y * 2 / ph * 2] } else { 255 };
+                        [g, g, g, 255]
+                    })
+                    .collect();
+                c.context.UpdateSubresource(c.held.as_ref().unwrap(), 0, None, desk.as_ptr() as *const _, (w * 4) as u32, 0);
+                c.part = (l as u32, t as u32, pw as u32, ph as u32);
+                // A black pointer in the middle of the first quarter.
+                c.pixels = vec![[0, 0, 0, 255]; 32 * 32];
+                c.cur_visible = true;
+                (c.cur_x, c.cur_y) = ((l + pw / 4) as i32, (t + ph / 4) as i32);
+                c.upload_pointer(32, 32).unwrap();
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: c.out_w, Height: c.out_h, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_NV12, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32, ..Default::default()
+                };
+                let mut tex = None;
+                c.device.CreateTexture2D(&desc, None, Some(&mut tex)).unwrap();
+                let target = tex.unwrap();
+                c.convert(&target).unwrap();
+                assert_eq!(c.shader.is_some(), shader);
+                let (ow, oh) = (c.out_w as usize, c.out_h as usize);
+                let y = read_nv12(&c, &target).0;
+                let at = |x: usize, z: usize| y[z * ow + x] as i32;
+                let want = |g: u8| g as i32 * 219 / 255 + 16;
+                let seen = [(4, 4), (ow - 5, 4), (4, oh - 5), (ow - 5, oh - 5), (ow / 2 - 5, oh / 2 - 5), (ow / 2 + 5, oh / 2 + 5), (ow / 4 + 20, oh / 4 + 20), (ow / 4 - 20, oh / 4 - 20)].map(|p| at(p.0, p.1));
+                let right = [want(40), want(90), want(140), want(190), want(40), want(190), 16, want(40)];
+                println!("{}: {seen:?}, right is {right:?}, brightest {}", c.method(), y.iter().max().unwrap());
+                assert!(seen.iter().zip(right).all(|(a, b)| (a - b).abs() <= 2));
+                // The cost of the look at the window, two times per frame.
+                c.game = Some(windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as isize);
+                let time = std::time::Instant::now();
+                (0..1000).for_each(|_| { let _ = c.find_game(); });
+                println!("one look at the window: {:.2} us", time.elapsed().as_secs_f64() * 1e3);
+                // The white around the window is at most in the half pixel of the edge.
+                assert!((2..ow - 2).all(|x| (2..oh - 2).all(|z| at(x, z) < 200)));
+            }
+        }
+    }
+
+    /// A window behind all others is in the picture, with its changes. Then the screen takes over again.
+    #[test]
+    #[ignore]
+    fn a_window_behind_others() {
+        use windows::core::w;
+        use windows::Win32::Foundation::COLORREF;
+        use windows::Win32::Graphics::Gdi::*;
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+            let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            for (shader, style) in [(true, WS_POPUP), (false, WS_POPUP), (true, WS_OVERLAPPEDWINDOW)] {
+                let mut c = Capture::new(60, 0, shader, "").unwrap();
+                c.direct = true;
+                let h = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, w!("STATIC"), w!("Reika test"), style, 200, 150, 960, 540, None, None, None, None).unwrap();
+                SetWindowPos(h, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW).unwrap();
+                let mut q = RECT::default();
+                GetClientRect(h, &mut q).unwrap();
+                let paint = |greys: [u32; 4]| {
+                    let dc = GetDC(h);
+                    for (i, g) in greys.iter().enumerate() {
+                        let (x, y) = (i as i32 % 2 * q.right / 2, i as i32 / 2 * q.bottom / 2);
+                        let b = CreateSolidBrush(COLORREF(g * 0x010101));
+                        FillRect(dc, &RECT { left: x, top: y, right: x + q.right / 2 + 1, bottom: y + q.bottom / 2 + 1 }, b);
+                        let _ = DeleteObject(b);
+                    }
+                    ReleaseDC(h, dc);
+                };
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: c.out_w, Height: c.out_h, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_NV12, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32, ..Default::default()
+                };
+                let mut tex = None;
+                c.device.CreateTexture2D(&desc, None, Some(&mut tex)).unwrap();
+                let target = tex.unwrap();
+                c.game = Some(h.0 as isize);
+                for greys in [[40, 90, 140, 190], [190, 140, 90, 40]] {
+                    let begin = std::time::Instant::now();
+                    let mut first = None;
+                    while begin.elapsed().as_millis() < 700 {
+                        let mut m = MSG::default();
+                        while PeekMessageW(&mut m, h, 0, 0, PM_REMOVE).as_bool() {
+                            DispatchMessageW(&m);
+                        }
+                        paint(greys);
+                        if c.grab(16) {
+                            first.get_or_insert(begin.elapsed().as_millis());
+                            c.convert(&target).unwrap();
+                        }
+                    }
+                    let (ow, oh) = (c.out_w as usize, c.out_h as usize);
+                    let y = read_nv12(&c, &target).0;
+                    let f = c.fit();
+                    let (fx, fy, fw, fh) = (f.0 as usize, f.1 as usize, f.2 as usize, f.3 as usize);
+                    let seen = [(fx + 6, fy + 6), (fx + fw - 7, fy + 6), (fx + 6, fy + fh - 7), (fx + fw - 7, fy + fh - 7)].map(|p| y[p.1 * ow + p.0] as i32);
+                    let right = greys.map(|g| g as i32 * 219 / 255 + 16);
+                    println!("{}, {}: {seen:?}, right is {right:?}, place {f:?} of {ow} x {oh}, first after {first:?} ms", c.method(), if style == WS_POPUP { "no frame" } else { "with a title" });
+                    assert!(!c.away && c.behind.is_some() && seen.iter().zip(right).all(|(a, b)| (a - b).abs() <= 2));
+                }
+                // Minimized: no picture.
+                let _ = ShowWindow(h, SW_SHOWMINNOACTIVE);
+                assert!(!c.grab(0) && c.away && c.behind.is_none());
+                // The game comes to the front: after a moment the screen itself is the source.
+                c.game = Some(GetForegroundWindow().0 as isize);
+                let begin = std::time::Instant::now();
+                while begin.elapsed().as_millis() < 500 {
+                    if c.grab(16) {
+                        c.convert(&target).unwrap();
+                    }
+                }
+                assert!(!c.away && c.behind.is_none() && !c.fresh);
+                let _ = DestroyWindow(h);
+            }
+        }
+    }
+
     /// Measurement: the cost of each call for one frame, at 60 fps. Needs motion on the screen.
     #[test]
     #[ignore]
@@ -1323,7 +1605,7 @@ mod tests {
     );
     #[test]
     fn dev_default() {
-        unsafe { make(false, NORMAL, "as OpenClip does it") }
+        unsafe { make(false, NORMAL, "as Reika does it") }
     }
     #[test]
     fn dev_adapter() {
@@ -1358,6 +1640,36 @@ mod shape_tests {
                 let (x, y, w, h) = fit(src, out);
                 assert!(x + w <= out.0 && y + h <= out.1 && (x | y | w | h) & 1 == 0, "{src:?} in {out:?}");
             }
+        }
+    }
+
+    #[test]
+    fn parts_of_a_screen() {
+        let r = |left, top, right, bottom| RECT { left, top, right, bottom };
+        let hd = (1920, 1080);
+        assert_eq!(part_of(r(0, 0, 1920, 1080), (0, 0), hd), Some((0, 0, 1920, 1080)));
+        // A window on the second screen, and one that is partly outside.
+        assert_eq!(part_of(r(2020, 50, 3300, 770), (1920, 0), hd), Some((100, 50, 1280, 720)));
+        assert_eq!(part_of(r(-100, -20, 1180, 700), (0, 0), hd), Some((0, 0, 1180, 700)));
+        // On another screen, and the small window of a start.
+        assert_eq!(part_of(r(1920, 0, 3840, 1080), (0, 0), hd), None);
+        assert_eq!(part_of(r(800, 400, 1100, 600), (0, 0), hd), None);
+    }
+
+    /// The same part, once from the picture of the user and once from the panel.
+    #[test]
+    fn parts_of_a_turned_screen() {
+        let (w, h, p) = (7u32, 5u32, (1u32, 2u32, 3u32, 2u32));
+        let px: Vec<u32> = (0..w * h).collect();
+        let mut want: Vec<u32> = (p.1..p.1 + p.3).flat_map(|y| (p.0..p.0 + p.2).map(move |x| y * w + x)).collect();
+        want.sort();
+        for turn in 0..4 {
+            let panel = to_panel(&px, w as usize, h as usize, turn).unwrap_or(px.clone());
+            let pw = if turn % 2 == 1 { h } else { w } as i32;
+            let r = part_on_panel(p, w, h, turn);
+            let mut got: Vec<u32> = (r.top..r.bottom).flat_map(|y| (r.left..r.right).map(move |x| (y * pw + x) as usize)).map(|i| panel[i]).collect();
+            got.sort();
+            assert_eq!(got, want, "turn {turn}");
         }
     }
 

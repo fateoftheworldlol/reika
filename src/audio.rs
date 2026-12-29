@@ -1246,7 +1246,7 @@ mod tests {
                 })
                 .unwrap();
         }
-        let path = std::env::temp_dir().join("openclip_aac_delay.aac");
+        let path = std::env::temp_dir().join("reika_aac_delay.aac");
         std::fs::write(&path, &out).unwrap();
         println!("235 blocks in, {frames} frames out, {silent} of them without encoder work, file {}", path.display());
     }

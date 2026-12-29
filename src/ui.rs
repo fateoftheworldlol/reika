@@ -1,13 +1,14 @@
-//! The OpenClip window: library, editor and settings.
-//! It runs as its own process (`openclip.exe --ui`). When the window is closed,
+//! The Reika window: library, editor and settings.
+//! It runs as its own process (`reika.exe --ui`). When the window is closed,
 //! the process is gone and costs no RAM. It talks to the background program
-//! with `openclip.ini` and window messages.
+//! with `reika.ini` and window messages.
 //!
 //! How it works: `draw` paints the whole window and writes down each place that can be
 //! clicked (`hits`). The mouse and the keyboard use that list. There are no child
 //! windows, except one text field while the user types.
 
 use crate::dust::{Dust, Piece};
+use crate::snow::Snow;
 use crate::cut::Sound;
 use crate::app::{autostart_is_on, load_icon, set_autostart, wide, Mark, WINDOW_CLASS, UI_CLASS, WM_APP_EVENT, WM_APP_INFO, WM_APP_PAUSE, WM_APP_RELOAD, WM_APP_SAVE, WM_APP_STATUS};
 use crate::gfx::*;
@@ -19,7 +20,7 @@ use std::cell::Cell;
 use std::hash::Hash;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Instant, SystemTime};
@@ -40,6 +41,8 @@ use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const WM_PLAYER: u32 = WM_APP + 20;
+/// How the message of a running upload starts.
+const UPLOADING: &str = "Uploading";
 const WM_WORKER: u32 = WM_APP + 21;
 const EM_SETSEL: u32 = 0x00b1;
 const EM_GETSEL: u32 = 0x00b0;
@@ -219,6 +222,17 @@ enum Act {
     PickAll,
     PickNone,
     DeletePicked,
+    CopyPicked,
+    /// Make all selected clips favorites, or none of them.
+    FavPicked,
+    /// Upload these clips and copy their links.
+    /// Ask at which host.
+    Link(Vec<PathBuf>),
+    /// Upload to the host with this number in `link::HOSTS`.
+    LinkAt(Vec<PathBuf>, usize),
+    /// Make the file for the website with this number in `link::SITES`, and open both.
+    LinkSite(PathBuf, usize),
+    LinkStop,
     /// Bring the deleted clips back.
     Undo,
     /// The answer to "Delete?".
@@ -277,6 +291,15 @@ enum Act {
     Autostart,
     /// Ask for a new version once per day.
     Updates,
+    AutoEvent(u32),
+    AutoRanked,
+    AutoPictures,
+    /// 0 = black, 1 = the own picture.
+    Backdrop(u32),
+    PictureFile,
+    Snow,
+    /// 0 = only the game, 1 = the whole desktop.
+    Whole(u32),
     Log,
     LogFolder,
     /// Ask now.
@@ -311,6 +334,8 @@ enum Menu {
     Devices(bool),
     /// The open programs, to add a missing game.
     Games,
+    /// Where the links of these clips should be.
+    Hosts(Vec<PathBuf>),
 }
 
 /// One line of a menu.
@@ -425,6 +450,10 @@ enum Done {
     Step(f32),
     /// True: the copy has no sound, because Windows cannot decode it.
     Shared(PathBuf, Option<(PathBuf, bool)>),
+    /// The links of the uploaded clips, how many clips it should be, the host, and true when it has a fault.
+    Linked(Vec<String>, usize, &'static crate::link::Host, bool),
+    /// The file for a website, and true when Windows cannot read its sound.
+    ForSite(Option<(PathBuf, bool)>, &'static crate::link::Site),
     /// The old clip, the new one, and true when it took the place of the old one.
     Cut(PathBuf, Option<PathBuf>, bool),
     /// The sound devices: desktop sound, microphones.
@@ -433,12 +462,19 @@ enum Done {
     Update(update::State),
     /// The new version is in place, or it is not.
     Installed(bool),
+    /// The picture for the background, or None: nobody can read it.
+    Back(PathBuf, Option<Img>),
 }
 
 struct Ui {
     hwnd: HWND,
     g: Gfx,
     surf: Option<Surface>,
+    /// The picture behind the window, and how much of it is visible.
+    photo: Option<(Img, f32)>,
+    /// The file that is loaded or on its way.
+    back_of: PathBuf,
+    snow: Snow,
     scale: f32,
     w: f32,
     h: f32,
@@ -618,6 +654,8 @@ struct Ui {
     player: Option<Player>,
     /// Pictures of the timeline: the one before, the new one and its time.
     strip: Vec<(Option<Img>, Option<Img>, Instant)>,
+    /// The kills in the open clip, in seconds.
+    kills: Vec<f64>,
     wave: Vec<f32>,
     wave_was: Vec<f32>,
     wave_nr: u32,
@@ -637,6 +675,8 @@ struct Ui {
     save_at: R,
     /// The clip that becomes small for Discord, and how much of it is done.
     sharing: Option<(PathBuf, f32)>,
+    /// An upload runs. True in there stops it.
+    linking: Option<Arc<AtomicBool>>,
     /// The last one that is ready, and when.
     shared: Option<(PathBuf, Instant)>,
     sound_at: R,
@@ -814,7 +854,7 @@ unsafe fn tray_window() -> Option<HWND> {
     if let Some(h) = tests::FAKE.with(|f| f.get()) {
         return Some(HWND(h as *mut _));
     }
-    FindWindowW(WINDOW_CLASS, w!("OpenClip")).ok().filter(|h| !h.is_invalid())
+    FindWindowW(WINDOW_CLASS, w!("Reika")).ok().filter(|h| !h.is_invalid())
 }
 
 /// Thumbnails. Several of these run at the same time.
@@ -983,6 +1023,9 @@ impl Ui {
             pill_old: Pill::Start.sign(0.0),
             pill_at: Instant::now(),
             spin: (0.0, Instant::now()),
+            photo: None,
+            back_of: PathBuf::new(),
+            snow: Snow::new(),
             spin_on: false,
             pill_box: (R::default(), WHITE),
             pill_edge: (0.0, WHITE),
@@ -1003,6 +1046,7 @@ impl Ui {
             saving: false,
             save_at: R::default(),
             sharing: None,
+            linking: None,
             shared: None,
             sound_at: R::default(),
             queue,
@@ -1077,6 +1121,7 @@ impl Ui {
             last_edit: None,
             asked_save: None,
             saved: None,
+            kills: vec![],
             wave: vec![],
             wave_was: vec![],
             wave_nr: 0,
@@ -1160,13 +1205,18 @@ impl Ui {
             return;
         }
         c.clear(FRAME);
-        c.grain(all, 0.0, 0.32);
+        let back = self.photo.take().filter(|_| self.s.backdrop);
+        // Around the panel the picture is a little brighter.
+        let around = back.as_ref().map_or(0.0, |b| b.1 * 1.4);
+        if let Some((i, _)) = &back {
+            c.image("back", i, all, 0.0);
+            c.fill(all, 0.0, C(0, 1.0 - around));
+        }
         let panel = r(GAP, TOP, self.w - 2.0 * GAP, self.h - TOP - GAP);
 
-        // The main panel lies on the frame as its own layer.
-        c.shadow(panel, 12.0, 10.0, 0.6);
-        c.fill(panel, 12.0, PANEL);
-        c.grain(panel, 12.0, 0.26);
+        // On black a shadow is not visible, and it would make the own picture too dark.
+        c.fill(panel, 12.0, C(PANEL.0, back.as_ref().map_or(1.0, |b| 1.0 - b.1 / around)));
+        self.photo = back;
         c.clip(panel, 12.0);
         // The new view pushes the old one to the side.
         let far = 90.0 * self.side;
@@ -1582,9 +1632,20 @@ impl Ui {
         self.pill_now.speed() > 0.0 && !self.mo.still && self.full.is_none() && GetForegroundWindow() == self.hwnd
     }
 
-    /// Only the sign: a small part of the window, so this is much less work than a complete picture.
+    /// Snow is in this view. Not where the user looks at a clip.
+    fn snowy(&self) -> bool {
+        self.s.snow && !self.mo.still && self.full.is_none() && matches!(self.view.page, Page::Library | Page::Settings | Page::Values)
+    }
+
+    /// It falls only while the user works with this window, as with the balls. Else it stands still and costs nothing.
+    unsafe fn snows(&self) -> bool {
+        self.snowy() && GetForegroundWindow() == self.hwnd && !IsIconic(self.hwnd).as_bool()
+    }
+
+    /// The balls and the snow: a small part of the window, so this is much less work than a complete picture.
     unsafe fn spin_step(&mut self) {
-        if !self.spins() {
+        let (sign, snow) = (self.spins(), self.snows());
+        if !sign && !snow {
             self.spin_on = false;
             let _ = KillTimer(self.hwnd, 3);
             return;
@@ -1593,7 +1654,7 @@ impl Ui {
             return;
         }
         // The white part grows. A new picture only when it is one pixel larger: some per second.
-        if let (Some(f), Pill::Save | Pill::Key) = (self.fill_now(), self.pill_now) {
+        if let (true, Some(f), Pill::Save | Pill::Key) = (sign, self.fill_now(), self.pill_now) {
             let (x, w) = self.pill_at_x;
             let edge = x + w * f as f32 / 1000.0 / self.s.clip_seconds.max(1) as f32;
             if (edge - self.pill_edge.0) * self.scale >= 1.0 {
@@ -1601,17 +1662,34 @@ impl Ui {
                 return;
             }
         }
+        self.small_step(sign, snow);
+    }
+
+    unsafe fn small_step(&mut self, sign: bool, snow: bool) {
         let Some(s) = self.surf.take() else { return };
+        if snow && !s.has_base() {
+            self.surf = Some(s);
+            return self.redraw();
+        }
         let g = &*(&self.g as *const Gfx);
         s.rt.BeginDraw();
         let c = s.canvas(g);
-        let b = self.pill_box.0;
-        c.fill(b, 0.0, self.pill_box.1);
-        let x = self.pill_edge.0.max(b.x);
-        if x < b.right() {
-            c.fill(r(x, b.y, b.right() - x, b.h), 0.0, self.pill_edge.1);
+        if snow {
+            c.base(r(0.0, 0.0, self.w, self.h));
         }
-        self.draw_sign(&c);
+        if sign {
+            let b = self.pill_box.0;
+            c.fill(b, 0.0, self.pill_box.1);
+            let x = self.pill_edge.0.max(b.x);
+            if x < b.right() {
+                c.fill(r(x, b.y, b.right() - x, b.h), 0.0, self.pill_edge.1);
+            }
+            self.draw_sign(&c);
+        }
+        if snow {
+            self.snow.go(self.w, self.h);
+            self.snow.draw(&c, self.w, self.h);
+        }
         if s.rt.EndDraw(None, None).is_ok() {
             self.surf = Some(s);
         } else {
@@ -2188,29 +2266,40 @@ impl Ui {
         let y = t.bottom() + 4.0;
         let right = if self.s.sort == 3 { size_name(clip.bytes) } else { when(clip) };
         let rw = c.g.text_width(&right, 12.0, false) + 4.0;
-        c.text(&title(clip), r(b.x + 12.0, y - 0.5, b.w - 34.0 - rw.max(26.0), 30.0), 13.0, true, Al::L, TEXT);
-        // The time changes to the menu button.
-        c.text(&right, r(b.right() - 13.0 - rw, y - 0.5, rw, 30.0), 12.0, false, Al::R, C(SUB.0, 1.0 - k));
-        if k > 0.0 {
-            let more = r(b.right() - 36.0, y, 30.0, 30.0);
-            let a = Act::Menu(clip.path.clone());
-            let was = self.ghost;
-            self.ghost |= !up;
-            // While the menu is open, its button stays lit.
-            let l = if menu_here { self.mo.to(("lit", &a, false), 0.0, 1.0, 45.0) } else { self.lit(more, &a) };
-            c.group(k, 0.0, 0.8 + 0.2 * k, more, || {
-                self.glow(c, more, 7.0, l);
-                c.icon(icons::DOTS, more, 18.0, mix(SUB, WHITE, l));
-            });
-            self.ghost = was;
-        }
+        // The menu button is always there: nobody finds one that comes only under the mouse.
+        let more = r(b.right() - 34.0, y, 30.0, 30.0);
+        c.text(&title(clip), r(b.x + 12.0, y - 0.5, more.x - 8.0 - rw - b.x - 12.0, 30.0), 13.0, true, Al::L, TEXT);
+        c.text(&right, r(more.x - 1.0 - rw, y - 0.5, rw, 30.0), 12.0, false, Al::R, SUB);
+        let a = Act::Menu(clip.path.clone());
+        // While the menu is open, its button stays lit.
+        let l = if menu_here { self.mo.to(("lit", &a, false), 0.0, 1.0, 45.0) } else { self.lit(more, &a) };
+        self.glow(c, more, 7.0, l);
+        c.icon(icons::DOTS, more, 18.0, mix(SUB, WHITE, l.max(0.5 * k)));
     }
 
     /// The lines of a menu, and its width.
     fn lines(&self, m: &Menu) -> (f32, Vec<Line>) {
         let item = |t: &str, ic, a, on| Line::Item(t.to_string(), ic, a, on, String::new());
         let key = |t: &str, ic, a, k: &str| Line::Item(t.to_string(), ic, a, false, k.to_string());
+        let link = |l: Vec<PathBuf>| {
+            let n = l.len();
+            let t = if n > 1 { format!("Create {n} links") } else { "Create Link".into() };
+            if self.linking.is_some() { key("Stop the upload", icons::X, Act::LinkStop, "L") } else { key(&t, icons::LINK, Act::Link(l), "L") }
+        };
         match m {
+            // One of several selected clips: the menu is for all of them.
+            Menu::Clip(p) if self.picked.len() > 1 && self.picked.contains(p) => {
+                let l = self.picked_list();
+                let n = l.len();
+                let fav = if l.iter().all(|p| self.favs.contains(p)) { "Remove favorites" } else { "Favorite" };
+                (228.0, vec![
+                    key(fav, icons::STAR, Act::FavPicked, "F"),
+                    key(&format!("Copy {n} clips"), icons::COPY, Act::CopyPicked, "C"),
+                    link(l),
+                    key("Select none", icons::X, Act::PickNone, "S"),
+                    key(&format!("Delete {n} clips"), icons::TRASH, Act::DeletePicked, "D"),
+                ])
+            }
             Menu::Clip(p) => {
                 let p = p.clone();
                 let fav = if self.favs.contains(&p) { "Remove favorite" } else { "Favorite" };
@@ -2220,6 +2309,7 @@ impl Ui {
                     key("Rename", icons::PENCIL, Act::Rename(p.clone()), "R"),
                     key("Copy", icons::COPY, Act::Copy(p.clone()), "C"),
                     key("Copy for Discord", icons::BRAND_DISCORD, Act::Discord(p.clone()), "P"),
+                    link(vec![p.clone()]),
                     key("Show in folder", icons::FOLDER, Act::Show(p.clone()), "O"),
                     key("Delete", icons::TRASH, Act::Delete(p.clone()), "D"),
                 ];
@@ -2240,6 +2330,16 @@ impl Ui {
                 v.extend(self.programs.iter().take(12).map(|(exe, name)| item(name, icons::DEVICE_GAMEPAD_2, Act::GameAdd(exe.clone(), name.clone()), false)));
                 v.push(item("Choose a file", icons::FOLDER, Act::GameFile, false));
                 (DEVICE_W, v)
+            }
+            Menu::Hosts(l) => {
+                let mut v = vec![Line::Head("Create the link at")];
+                v.extend(crate::link::HOSTS.iter().enumerate().map(|(i, h)| Line::Item(h.name.into(), h.icon, Act::LinkAt(l.clone(), i), false, h.stays.into())));
+                // The user puts the file there by hand, so one at a time.
+                if let [p] = &l[..] {
+                    v.push(Line::Head("Or put it on a website"));
+                    v.extend(crate::link::SITES.iter().enumerate().map(|(i, h)| Line::Item(h.name.into(), h.icon, Act::LinkSite(p.clone(), i), false, "Opens".into())));
+                }
+                (208.0, v)
             }
             Menu::Save => (228.0, vec![key("Save as new clip", icons::FILE, Act::SaveCut(false), "N"), key("Overwrite this clip", icons::REFRESH, Act::SaveCut(true), "O")]),
             Menu::Parts => {
@@ -2316,7 +2416,7 @@ impl Ui {
                     Line::Item(t, ic, a, on, right) => {
                         let l = self.lit(q, &a);
                         // Delete is red, and its light is a lighter red.
-                        let red = matches!(a, Act::Delete(_));
+                        let red = matches!(a, Act::Delete(_) | Act::DeletePicked);
                         c.fill(q, 7.0, if red { C(0xff8f8a, 0.17 * l.min(1.3)) } else { wa(0.09 * l) });
                         let s = self.mo.on(("chosen", &a), on, 34.0);
                         let col = if red { mix(RED, C(0xff8f8a, 1.0), l) } else { WHITE };
@@ -2452,7 +2552,7 @@ impl Ui {
                 c.ring(b.grow(-0.5), 9.5, C(RED.0, 0.65), 1.0);
             }
             let col = if bad { RED } else { TEXT };
-            c.icon_text(if bad { icons::ALERT_TRIANGLE } else { icons::CHECK }, r(b.x + 14.0, b.y, 28.0, 38.0), 13.0, true, col);
+            c.icon_text(if bad { icons::ALERT_TRIANGLE } else if t.starts_with(UPLOADING) { icons::LINK } else { icons::CHECK }, r(b.x + 14.0, b.y, 28.0, 38.0), 13.0, true, col);
             c.text(&t, r(b.x + 39.0, b.y - 0.5, w - 44.0 - bw, 38.0), 13.0, true, Al::L, col);
             if undo {
                 let q = r(b.right() - bw - 1.0, b.y + 5.0, bw - 4.0, 28.0);
@@ -2641,6 +2741,13 @@ impl Ui {
         c.text(&a, r(b.x + 120.0, y - 0.5, tw, 34.0), 12.5, true, Al::R, TEXT);
         c.text(&z, r(x - 10.0 - tw, y - 0.5, tw, 34.0), 12.5, false, Al::L, C(0xd8d8d8, 1.0));
         let t = r(b.x + 120.0 + tw + 14.0, y + 15.0, x - 10.0 - 2.0 * tw - 28.0 - b.x - 120.0, 4.0);
+        // A pin over the line for each kill. The handle is on top of it.
+        for k in self.kills.iter().filter(|k| **k <= len) {
+            let x = t.x + t.w * (k / len) as f32;
+            c.fill(r(x - 2.0, t.y - 7.0, 4.0, 13.0), 2.0, C(0, 0.45));
+            c.fill(r(x - 1.0, t.y - 6.0, 2.0, 11.0), 1.0, TEAL);
+            c.dot(x, t.y - 8.0, 3.5, TEAL);
+        }
         self.slider(c, t, (pos / len) as f32, 0.0, Act::Seek, ms);
     }
 
@@ -2709,7 +2816,9 @@ impl Ui {
         let p = r(p.x + room, p.y, p.w - room, p.h);
 
         let pad = 16.0;
-        let foot = 124.0;
+        // The marks of the kills need some room between the video and the timeline.
+        let pins = if self.kills.is_empty() { 0.0 } else { 14.0 };
+        let foot = 124.0 + pins;
         let v = self.video(c, r(p.x + pad, p.y + pad, p.w - 2.0 * pad, p.h - foot - pad), 10.0);
         let playing = self.playing();
         let h = self.hit(v, Act::Play) && !playing;
@@ -2718,7 +2827,7 @@ impl Ui {
 
         // Timeline: pictures of the clip, white frame around the part that stays.
         let len = self.length().max(0.001);
-        let t = r(p.x + pad + 14.0, p.bottom() - foot + 14.0, p.w - 2.0 * pad - 28.0, 46.0);
+        let t = r(p.x + pad + 14.0, p.bottom() - foot + 14.0 + pins, p.w - 2.0 * pad - 28.0, 46.0);
         self.wave_box = t;
         c.sunk(r(t.x - 14.0, t.y - 3.0, t.w + 28.0, t.h + 6.0), 9.0);
         self.hits.push((t, Act::Seek));
@@ -2777,6 +2886,12 @@ impl Ui {
         };
         let xa = t.x + t.w * self.share("cuta", pa, ms);
         let xb = t.x + t.w * self.share("cutb", pb, ms);
+        // A line in the pictures for each kill, and its sign above them. Outside of the cut both are dark.
+        let kills: Vec<(f32, f32)> = self.kills.iter().filter(|k| **k <= len).map(|k| (t.x + t.w * (k / len) as f32, if *k < self.cut.0 || *k > end { 0.35 } else { 1.0 } * calm)).collect();
+        for (x, a) in &kills {
+            c.fill(r(x - 2.0, t.y, 4.0, t.h), 0.0, C(0, 0.4 * a));
+            c.fill(r(x - 1.0, t.y, 2.0, t.h), 0.0, C(TEAL.0, 0.9 * a));
+        }
         // The parts that go away are dark. When they turn to dust, they get their light back.
         let dark = C(0x090909, 0.78 * self.snip.as_ref().map_or(1.0, |s| (1.0 - s.t / 0.12).max(0.0)));
         c.fill(r(t.x, t.y, xa - t.x, t.h), 0.0, dark);
@@ -2789,6 +2904,13 @@ impl Ui {
             c.fill(q, 4.0, WHITE);
             let g = 5.0 * k;
             c.fill(r(q.x + 5.0, q.y + q.h / 2.0 - 7.0 - g, 2.0, 14.0 + 2.0 * g), 1.0, C(0x555555, 1.0));
+        }
+        for (x, a) in &kills {
+            let q = r(x - 9.0, t.y - 24.0, 18.0, 18.0);
+            c.fill(r(x - 1.0, q.bottom() - 1.0, 2.0, 4.0), 0.0, C(TEAL.0, *a));
+            c.fill(q, 9.0, C(0x1b1b1b, *a));
+            c.ring(q.grow(-0.5), 8.5, C(TEAL.0, 0.55 * a), 1.0);
+            c.icon(icons::SKULL, q, 12.0, C(TEAL.0, *a));
         }
         let (pos, ms) = self.position();
         let at = t.w * self.share("mark", (pos / len) as f32, ms);
@@ -3238,9 +3360,9 @@ impl Ui {
                 ("Bitrate now", bits),
                 ("Bitrate on average", limit),
             ]));
-            let ring = v("ms").min(self.s.longest() as f64 * 1000.0) / 1000.0;
+            let ring = v("ms").min(self.s.buffer() as f64 * 1000.0) / 1000.0;
             out.push((1, "Replay", vec![
-                ("Length now", format!("{ring:.0} s of {} s", self.s.longest())),
+                ("Length now", format!("{ring:.0} s of {} s", self.s.buffer())),
                 ("Video", mb(v("ring"))),
                 ("Of that in RAM", mb(v("ram"))),
                 ("Place", if v("disk") > 0.0 { "On the disk" } else { "In RAM" }.into()),
@@ -3309,15 +3431,19 @@ impl Ui {
         let sound = self.mo.on("devsound", s.desktop_audio, 36.0);
         let mic = self.mo.on("devmic", s.mic, 36.0);
         let spot = self.mo.on("popupspot", s.popup, 36.0);
-        let groups: [(usize, &str, &[(&'static str, &str)]); 9] = [
+        let whole = self.mo.on("whole", s.desktop, 36.0);
+        let photo = self.mo.on("photo", s.backdrop, 36.0);
+        let groups: [(usize, &str, &[(&'static str, &str)]); 11] = [
             (0, "Clip lengths", &[(icons::KEYBOARD, "Keys")]),
+            (0, "Auto clip (Valorant)", &[(icons::SPARKLES, "Kill"), (icons::SPARKLES, "2K"), (icons::SPARKLES, "3K"), (icons::SPARKLES, "4K"), (icons::SPARKLES, "Ace"), (icons::DEVICE_GAMEPAD_2, "Competitive only"), (icons::EYE, "Detector pictures")]),
             (0, "Recording", &[(icons::KEYBOARD, "Start and stop")]),
-            (0, "Screen", &[("", "Screens"), (icons::SPARKLES, "Automatic")]),
+            (0, "Screen", &[(icons::DEVICE_GAMEPAD_2, "Record"), ("", "Screens"), (icons::SPARKLES, "Automatic")]),
             (0, "Video", &[(icons::GAUGE, "Preset"), (icons::DEVICE_DESKTOP, "Resolution"), (icons::MOVIE, "Frame rate"), (icons::SPARKLES, "Quality"), (icons::STACK_2, "Replay")]),
             (0, "After a save", &[(icons::BELL, "Popup"), (icons::LAYOUT_SIDEBAR, "Popup position"), (icons::MUSIC, "Sound")]),
             (1, "Sound", &[(icons::VOLUME, "Desktop sound"), (icons::HEADSET, "Sound device"), (icons::MICROPHONE, "Microphone"), (icons::ADJUSTMENTS_HORIZONTAL, "Microphone device")]),
             (1, "Clips", &[(icons::TAG, "Clip names"), (icons::CURSOR_TEXT, "Text"), (icons::CALENDAR, "Date"), (icons::EYE, "Example"), (icons::FOLDER, "Folder"), (icons::DEVICE_GAMEPAD_2, "A folder for each game"), (icons::BRAND_DISCORD, "Discord limit"), (icons::CHART_BAR, "Used space"), (icons::DATABASE, "Storage limit")]),
             (1, "Games", &[(icons::DEVICE_GAMEPAD_2, "Games")]),
+            (1, "Look", &[(icons::DEVICE_DESKTOP, "Background"), (icons::PHOTO, "Picture"), (icons::SNOWFLAKE, "Snow")]),
             (1, "Program", &[(icons::POWER, "Start with Windows"), (icons::BRAND_DISCORD, "Discord status"), (icons::REFRESH, "Look for updates"), (icons::DOWNLOAD, "Version"), (icons::CHART_BAR, "Technical values"), (icons::FILE_TEXT, "Log")]),
         ];
         for (n, (col, head, g)) in groups.into_iter().enumerate() {
@@ -3327,7 +3453,9 @@ impl Ui {
                 "Text" => ROW * open,
                 "Keys" => keys_h,
                 "Games" => games_h,
-                "Screens" => SCREENS,
+                "Screens" => SCREENS * whole,
+                "Automatic" => ROW * whole,
+                "Picture" => ROW * photo,
                 "Sound device" => ROW * sound,
                 "Microphone device" => ROW * mic,
                 "Popup position" => ROW * spot,
@@ -3379,7 +3507,17 @@ impl Ui {
                     continue;
                 }
                 if *name == "Screens" {
-                    self.screen_tiles(c, r(x + 14.0, ry + 12.0, w - 28.0, SCREENS - 24.0));
+                    // Which screen matters only for the desktop. The game brings its own.
+                    if whole > 0.0 {
+                        let was = std::mem::replace(&mut self.ghost, !s.desktop);
+                        c.clip(b, 12.0);
+                        c.group(whole * whole, -14.0 * (1.0 - whole), 1.0, r(x, ry, w, SCREENS), || {
+                            c.fill(r(x + 1.0, ry, w - 2.0, 1.0), 0.0, wa(0.06));
+                            self.screen_tiles(c, r(x + 14.0, ry + 12.0, w - 28.0, SCREENS - 24.0));
+                        });
+                        c.unclip();
+                        self.ghost = was;
+                    }
                     continue;
                 }
                 // These rows open when the switch above them is on.
@@ -3387,6 +3525,8 @@ impl Ui {
                     "Sound device" => Some((sound, s.desktop_audio)),
                     "Microphone device" => Some((mic, s.mic)),
                     "Popup position" => Some((spot, s.popup)),
+                    "Automatic" => Some((whole, s.desktop)),
+                    "Picture" => Some((photo, s.backdrop)),
                     _ => None,
                 };
                 if let Some((k, on)) = part {
@@ -3395,11 +3535,27 @@ impl Ui {
                         c.group(k * k, -14.0 * (1.0 - k), 1.0, r(x, ry, w, ROW), || {
                             c.fill(r(x + 1.0, ry, w - 2.0, 1.0), 0.0, wa(0.06));
                             c.icon_text(ic, r(x + 18.0, ry, 32.0, ROW), 13.5, false, TEXT);
-                            c.text(name.split(' ').last().map_or("", |l| if l == "device" { "Device" } else { "Position" }), r(x + 46.0, ry - 0.5, 90.0, ROW), 13.5, false, Al::L, TEXT);
+                            c.text(match *name { "Automatic" | "Picture" => name, "Popup position" => "Position", _ => "Device" }, r(x + 46.0, ry - 0.5, 90.0, ROW), 13.5, false, Al::L, TEXT);
                             let (right, cy) = (x + w - 12.0, ry + 10.0);
                             if *name == "Popup position" {
                                 let l: Vec<(u32, &str)> = settings::CORNERS.iter().enumerate().map(|(i, t)| (i as u32, *t)).collect();
                                 self.seg_in(c, right, cy, &l, s.corner, &Act::Corner, w - 140.0);
+                            } else if *name == "Picture" {
+                                let bw = c.g.text_width("Change", 13.0, true) + 28.0;
+                                self.button(c, r(right - bw, cy, bw, 32.0), None, "Change", Act::PictureFile, false);
+                                let t = s.picture.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
+                                c.text(&t, r(x + 130.0, ry - 0.5, right - bw - 12.0 - x - 130.0, ROW), 13.0, false, Al::R, SUB);
+                            } else if *name == "Automatic" {
+                                let lost = !s.screen.is_empty() && !self.screens.iter().any(|q| q.id == s.screen);
+                                self.switch(c, right, cy, s.screen.is_empty(), Act::ScreenAuto);
+                                let t = if lost {
+                                    "Your screen is off, so this is automatic now".to_string()
+                                } else if s.screen.is_empty() {
+                                    self.screen_now().map_or(String::new(), |q| format!("Now screen {}", q.number()))
+                                } else {
+                                    String::new()
+                                };
+                                c.text(&t, r(x + 130.0, ry - 0.5, right - 56.0 - x - 130.0, ROW), 13.0, false, Al::R, SUB);
                             } else {
                                 self.device_button(c, r(right - DEVICE_W, cy, DEVICE_W, 32.0), *name == "Microphone device");
                             }
@@ -3446,21 +3602,12 @@ impl Ui {
                         self.chip(c, bx, cy, "Text", own_on, Act::Part(3));
                     }
                     "Example" => {
-                        let n = settings::clip_name(&s.name, Some("Rocket League"), local(SystemTime::now()), s.date) + ".mp4";
+                        let n = settings::clip_name(&settings::titled(&s.name, 0), Some("Rocket League"), local(SystemTime::now()), s.date) + ".mp4";
                         c.text(&n, r(x + 150.0, ry - 0.5, right - x - 150.0, ROW), 13.0, false, Al::R, SUB);
                     }
-                    "Automatic" => {
-                        let lost = !s.screen.is_empty() && !self.screens.iter().any(|q| q.id == s.screen);
-                        self.switch(c, right, cy, s.screen.is_empty(), Act::ScreenAuto);
-                        let t = if lost {
-                            "Your screen is off, so this is automatic now".to_string()
-                        } else if s.screen.is_empty() {
-                            self.screen_now().map_or(String::new(), |q| format!("Now screen {}", q.number()))
-                        } else {
-                            String::new()
-                        };
-                        c.text(&t, r(x + 130.0, ry - 0.5, right - 56.0 - x - 130.0, ROW), 13.0, false, Al::R, SUB);
-                    }
+                    "Background" => self.seg(c, right, cy, &[(0, "Black"), (1, "Picture")], s.backdrop as u32, &Act::Backdrop),
+                    "Snow" => self.switch(c, right, cy, s.snow, Act::Snow),
+                    "Record" => self.seg(c, right, cy, &[(0, "Only the game"), (1, "Desktop")], s.desktop as u32, &Act::Whole),
                     "Replay" => self.seg(c, right, cy, &[(0, "In RAM"), (1, "On the disk")], s.disk as u32, &Act::Disk),
                     "Date" => {
                         let l: Vec<(u32, &str)> = settings::DATES.iter().enumerate().map(|(i, t)| (i as u32, *t)).collect();
@@ -3504,6 +3651,12 @@ impl Ui {
                             self.ghost = was;
                         }
                     }
+                    "Kill" | "2K" | "3K" | "4K" | "Ace" => {
+                        let n = crate::killfeed::EVENTS.iter().position(|e| e == name).unwrap_or(0) as u32;
+                        self.switch(c, right, cy, s.auto >> n & 1 == 1, Act::AutoEvent(n));
+                    }
+                    "Competitive only" => self.switch(c, right, cy, s.auto_ranked, Act::AutoRanked),
+                    "Detector pictures" => self.switch(c, right, cy, s.auto_pictures, Act::AutoPictures),
                     "Popup" => self.switch(c, right, cy, s.popup, Act::Popup),
                     "Sound" => self.switch(c, right, cy, s.sound, Act::Sound),
                     "Start with Windows" => self.switch(c, right, cy, self.autostart, Act::Autostart),
@@ -3583,6 +3736,16 @@ impl Ui {
         let g = &*(&self.g as *const Gfx);
         s.rt.BeginDraw();
         self.draw(&s.canvas(g));
+        let snow = self.snows();
+        if snow {
+            s.keep_base();
+            self.snow.go(self.w, self.h);
+        } else {
+            s.drop_base();
+        }
+        if self.snowy() {
+            self.snow.draw(&s.canvas(g), self.w, self.h);
+        }
         // After a graphics driver reset, the next paint makes a new surface.
         if s.rt.EndDraw(None, None).is_ok() {
             self.surf = Some(s);
@@ -3592,7 +3755,7 @@ impl Ui {
         if self.mo.busy {
             self.animate();
         }
-        if !self.spin_on && self.spins() {
+        if !self.spin_on && (snow || self.spins()) {
             self.spin_on = true;
             SetTimer(self.hwnd, 3, 33, None);
         }
@@ -3753,6 +3916,7 @@ impl Ui {
                 let _ = self.strips.send(Job::Strip(p.clone(), self.wanted.load(Ordering::Relaxed)));
             }
         }
+        self.kills = v.clip.as_ref().filter(|_| film(v.page)).map_or(vec![], |p| games::kills(p));
         self.view = v;
         if self.view.page == Page::Settings {
             self.look_at_devices();
@@ -3917,6 +4081,17 @@ impl Ui {
                     }
                 }
                 Done::Devices(d) => self.devices = Some(d),
+                Done::Back(p, i) if p == self.back_of => {
+                    if i.is_none() {
+                        self.fail("The background picture cannot be opened");
+                    }
+                    if let Some(s) = &self.surf {
+                        s.forget("back");
+                    }
+                    self.photo = i.map(|i| { let k = visible(&i.px); (i, k) });
+                    self.redraw();
+                }
+                Done::Back(..) => {}
                 // While a version comes, an older question has no meaning.
                 Done::Update(u) => {
                     if !matches!((&self.update, &u), (update::State::Loading(..), n) if !matches!(n, update::State::Loading(..))) {
@@ -3938,6 +4113,44 @@ impl Ui {
                 Done::Step(x) => {
                     if let Some(s) = &mut self.sharing {
                         s.1 = x;
+                    }
+                    // An upload can take minutes. Its message stays, but not in place of another one: that can have "Undo".
+                    if self.linking.as_ref().map_or(false, |s| !s.load(Ordering::Relaxed)) && self.note.as_ref().map_or(true, |n| n.0.starts_with(UPLOADING)) {
+                        self.say(&format!("{UPLOADING} {:.0} %", (x * 100.0).min(99.0)));
+                    }
+                }
+                Done::ForSite(file, site) => {
+                    self.sharing = None;
+                    show = true;
+                    if let Some((p, lost)) = file {
+                        // Tests open no windows.
+                        if !cfg!(test) {
+                            let page = wide(site.page);
+                            ShellExecuteW(self.hwnd, w!("open"), PCWSTR(page.as_ptr()), None, None, SW_SHOWNORMAL);
+                            media::show_in_folder(&p);
+                        }
+                        self.say(&format!("Drag the clip from the folder to {}{}", site.name, if lost { ". It has no sound" } else { "" }));
+                    } else {
+                        failed = true;
+                        self.fail("The clip could not be prepared");
+                    }
+                }
+                Done::Linked(l, all, host, fault) => {
+                    let stopped = self.linking.take().map_or(false, |s| s.load(Ordering::Relaxed));
+                    self.sharing = None;
+                    let text = l.join("\r\n");
+                    // Tests do not touch the clipboard of the user.
+                    let copied = !l.is_empty() && (cfg!(test) || media::copy_text(self.hwnd, &text).is_ok());
+                    if copied && l.len() == all {
+                        self.say(&if all > 1 { format!("Links copied ({})", host.stays.to_lowercase()) } else { format!("Link copied. It {}", host.said) });
+                    } else if copied {
+                        show = true;
+                        self.say(&format!("Only {} of {all} uploaded. Links copied", l.len()));
+                    } else if stopped {
+                        self.say("Upload stopped");
+                    } else {
+                        failed = true;
+                        self.fail(&if fault { format!("{} has a problem. Try another one", host.name) } else { "Not uploaded. The log says why".into() });
                     }
                 }
                 Done::Shared(old, new) => {
@@ -4160,6 +4373,7 @@ impl Ui {
         if later {
             self.say("Starts after the recording");
         }
+        self.look_at_picture();
         if moved {
             self.game.clear();
             self.rescan();
@@ -4208,6 +4422,41 @@ impl Ui {
             let mut n = self.s.clone();
             n.folder = path.into();
             self.apply(n);
+        }
+    }
+
+    /// Load the picture for the background, in a thread: a large photo needs some time.
+    unsafe fn look_at_picture(&mut self) {
+        if !self.s.backdrop || self.s.picture.as_os_str().is_empty() || self.s.picture == self.back_of {
+            return;
+        }
+        self.back_of = self.s.picture.clone();
+        let p = self.back_of.clone();
+        self.in_thread(move |tell| {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let i = open_picture(&p, 2560).ok();
+            tell(Done::Back(p, i))
+        });
+    }
+
+    /// Ask for the picture behind the window.
+    unsafe fn browse_picture(&mut self) {
+        let Ok(dialog) = CoCreateInstance::<_, IFileOpenDialog>(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) else { return };
+        let _ = dialog.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: w!("Pictures"), pszSpec: w!("*.jpg;*.jpeg;*.png;*.bmp;*.webp;*.heic;*.gif;*.tif;*.tiff") }]);
+        if dialog.Show(self.hwnd).is_err() {
+            return; // cancelled
+        }
+        let Ok(p) = dialog.GetResult().and_then(|i| i.GetDisplayName(SIGDN_FILESYSPATH)) else { return };
+        let path = p.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(p.0 as *const _));
+        if !path.is_empty() {
+            // The same name can have another content now.
+            self.back_of = PathBuf::new();
+            let mut n = self.s.clone();
+            (n.picture, n.backdrop) = (path.into(), true);
+            self.apply(n);
+            self.look_at_picture();
+            self.redraw();
         }
     }
 
@@ -4456,6 +4705,11 @@ impl Ui {
         }
     }
 
+    /// The selected clips, in the order of the library.
+    fn picked_list(&self) -> Vec<PathBuf> {
+        self.clips.iter().map(|c| c.path.clone()).filter(|p| self.picked.contains(p)).collect()
+    }
+
     /// Select a clip, or take it out. With Shift: all clips from the last one to this one.
     fn pick(&mut self, p: PathBuf, range: bool) {
         let list = self.found();
@@ -4469,6 +4723,89 @@ impl Ui {
             }
         }
         self.pick_from = Some(p);
+    }
+
+    /// Upload clips and copy the links. A thread does it: the worker makes the pictures of the editor in the meantime.
+    fn upload(&mut self, l: Vec<PathBuf>, host: usize) {
+        let to: &'static crate::link::Host = &crate::link::HOSTS[host];
+        if self.sharing.is_some() || l.is_empty() {
+            return self.say("Wait for the other clip first");
+        }
+        let long = |p: &PathBuf| self.clips.iter().find(|c| c.path == *p).and_then(|c| c.len).map_or(false, |s| !crate::share::fits(s, crate::link::MOST_MB));
+        if l.iter().any(long) {
+            return self.fail("Too long to upload");
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        self.linking = Some(stop.clone());
+        self.sharing = Some((l[0].clone(), 0.0));
+        self.say(&format!("{UPLOADING} 0 %"));
+        self.in_thread(move |tell| unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let (n, mut links, mut fault) = (l.len(), vec![], false);
+            let last = Cell::new((0.0f32, Instant::now()));
+            for (i, p) in l.iter().enumerate() {
+                let step = |x: f32| {
+                    let x = (i as f32 + x) / n as f32;
+                    // Also once per second, so the message stays with a slow connection.
+                    if x - last.get().0 > 0.01 || last.get().1.elapsed().as_millis() > 1000 {
+                        last.set((x, Instant::now()));
+                        tell(Done::Step(x));
+                    }
+                    !stop.load(Ordering::Relaxed)
+                };
+                // First a copy with one sound track that everybody can play. Most clips need no new encode for it.
+                let r = crate::share::small(p, 0.0, 1e9, &Sound::SAME, crate::link::MOST_MB, &|x| { step(x * 0.2); }).and_then(|(file, _)| {
+                    let r = if step(0.2) {
+                        // 3 s between two tries, and "Stop" works in that time too.
+                        let wait = || (0..30).all(|_| { std::thread::sleep(std::time::Duration::from_millis(100)); !stop.load(Ordering::Relaxed) });
+                        crate::link::again(|| crate::link::upload(to, &file, &|x| step(0.2 + 0.8 * x)), wait)
+                    } else { Err(E_ABORT.into()) };
+                    let _ = std::fs::remove_file(&file);
+                    r
+                });
+                match r {
+                    Ok(u) => links.push(u),
+                    Err(e) => {
+                        fault = e.code() == crate::link::HOST_FAULT;
+                        if !stop.load(Ordering::Relaxed) {
+                            crate::log::fault(format!("Clip not uploaded: {e}"));
+                        }
+                        break;
+                    }
+                }
+            }
+            if !links.is_empty() {
+                crate::log::note(format!("Clips uploaded: {} of {n}", links.len()));
+            }
+            tell(Done::Linked(links, n, to, fault));
+        });
+    }
+
+    /// Make the file for a website: one sound track, H.264, and small enough. Nothing is uploaded here.
+    fn for_site(&mut self, p: PathBuf, site: usize) {
+        let to: &'static crate::link::Site = &crate::link::SITES[site];
+        if self.sharing.is_some() {
+            return self.say("Wait for the other clip first");
+        }
+        if self.clips.iter().find(|c| c.path == p).and_then(|c| c.len).map_or(false, |s| s > to.seconds || !crate::share::fits(s, to.mb)) {
+            return self.fail(&format!("Too long for {}", to.name));
+        }
+        self.sharing = Some((p.clone(), 0.0));
+        self.say("Preparing the clip");
+        self.in_thread(move |tell| unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let last = Cell::new(0.0f32);
+            let r = crate::share::small(&p, 0.0, 1e9, &Sound::SAME, to.mb, &|x| {
+                if x - last.get() > 0.01 {
+                    last.set(x);
+                    tell(Done::Step(x));
+                }
+            });
+            if let Err(e) = &r {
+                crate::log::fault(format!("Clip not prepared for {}: {e}", to.name));
+            }
+            tell(Done::ForSite(r.ok(), to));
+        });
     }
 
     unsafe fn set_gain(&mut self, g: f32) {
@@ -4503,6 +4840,7 @@ impl Ui {
 
     unsafe fn act(&mut self, a: Act) {
         // The menu with the sounds stays open: the user can change more than one.
+        let menu_at = self.menu.as_ref().map_or((self.mouse.0 - 8.0, self.mouse.1 + 8.0), |m| (m.0, m.1));
         if !matches!(a, Act::PartOff(_) | Act::PartLevel(_)) {
             self.menu = None;
         }
@@ -4589,8 +4927,8 @@ impl Ui {
             Act::Part(3) => {
                 let (own, on) = settings::name_parts(&n.name);
                 if own.is_empty() {
-                    self.s.name = settings::name_pattern("OpenClip", on);
-                    return self.open_field(Field::Text, "OpenClip");
+                    self.s.name = settings::name_pattern("Reika", on);
+                    return self.open_field(Field::Text, "Reika");
                 }
                 // One part must stay.
                 if on.contains(&true) {
@@ -4619,9 +4957,39 @@ impl Ui {
             }
             Act::Pick(p) => self.pick(p, false),
             Act::PickAll => self.picked = self.found().into_iter().map(|c| c.path).collect(),
-            Act::PickNone => self.picked.clear(),
+            Act::PickNone => {
+                self.picked.clear();
+                self.pick_from = None;
+            }
+            Act::CopyPicked => {
+                let l = self.picked_list();
+                // Tests do not touch the clipboard of the user.
+                let ok = media::data_objects(&l).and_then(|d| if cfg!(test) { Ok(()) } else { OleSetClipboard(&d).and_then(|_| OleFlushClipboard()) }).is_ok();
+                if ok {
+                    self.say(&format!("{} copied", clips_name(l.len())));
+                } else {
+                    self.fail("Not copied");
+                }
+            }
+            Act::FavPicked => {
+                let l = self.picked_list();
+                self.set_favs(|f| {
+                    let all = l.iter().all(|p| f.contains(p));
+                    l.into_iter().for_each(|p| { if all { f.remove(&p) } else { f.insert(p) }; });
+                });
+            }
+            // The next menu comes at the place of this one.
+            Act::Link(l) => self.menu = Some((menu_at.0, menu_at.1, Menu::Hosts(l))),
+            Act::LinkAt(l, host) => self.upload(l, host),
+            Act::LinkSite(p, site) => self.for_site(p, site),
+            Act::LinkStop => {
+                if let Some(s) = &self.linking {
+                    s.store(true, Ordering::Relaxed);
+                    self.say("Stopping the upload");
+                }
+            }
             Act::DeletePicked => {
-                let l: Vec<PathBuf> = self.clips.iter().map(|c| c.path.clone()).filter(|p| self.picked.contains(p)).collect();
+                let l = self.picked_list();
                 if !l.is_empty() {
                     (self.confirm, self.limit_ask, self.forever) = (Some(l), None, None);
                 }
@@ -4872,6 +5240,14 @@ impl Ui {
             Act::Popup => n.popup = !n.popup,
             Act::Sound => n.sound = !n.sound,
             Act::Updates => n.updates = !n.updates,
+            Act::AutoEvent(i) => n.auto ^= 1 << i,
+            Act::AutoRanked => n.auto_ranked = !n.auto_ranked,
+            Act::Backdrop(1) if n.picture.as_os_str().is_empty() => return self.browse_picture(),
+            Act::Backdrop(v) => n.backdrop = v == 1,
+            Act::PictureFile => return self.browse_picture(),
+            Act::Snow => n.snow = !n.snow,
+            Act::Whole(v) => n.desktop = v == 1,
+            Act::AutoPictures => n.auto_pictures = !n.auto_pictures,
             Act::Log => {
                 n.log = !n.log;
                 crate::log::set(n.log);
@@ -5095,7 +5471,7 @@ impl Ui {
                     if self.full.is_some() {
                         self.act(Act::Full);
                     } else if !self.picked.is_empty() {
-                        self.picked.clear();
+                        self.act(Act::PickNone);
                     } else if editor || viewer || self.view.page == Page::Values {
                         self.act(Act::Back);
                     }
@@ -5494,6 +5870,7 @@ pub fn run(updated: bool) {
         let _ = SetForegroundWindow(hwnd);
         if updated {
             (*UI).say(&format!("Updated to {}", update::VERSION));
+            let _ = crate::app::exe().map(|e| crate::setup::updated(&e));
         }
         if (*UI).s.updates {
             (*UI).look_for_update();
@@ -5515,7 +5892,9 @@ unsafe fn run_loop(hwnd: HWND, until: Option<Instant>) {
         let mut last = Instant::now();
         while until.map_or(true, |u| Instant::now() < u) {
             // While something moves: one picture for each picture of the screen. Else the program sleeps.
-            if (*UI).mo.busy && !IsIconic(hwnd).as_bool() {
+            // A clip needs this too: the timer is too coarse, and its pictures would come at uneven times.
+            let clip = (*UI).player.as_ref().map_or(false, |p| p.playing() || p.seeking());
+            if ((*UI).mo.busy || clip) && !IsIconic(hwnd).as_bool() {
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     if msg.message == WM_QUIT {
                         return;
@@ -5531,7 +5910,8 @@ unsafe fn run_loop(hwnd: HWND, until: Option<Instant>) {
                 // 120 pictures per second are enough. A 240 Hz screen would double the work.
                 let t = Instant::now();
                 next_frame();
-                if last.elapsed().as_secs_f32() < 0.006 && t.elapsed().as_secs_f32() < 0.006 {
+                // Without a new picture a step draws nothing, so a clip can look at each picture of the screen.
+                if (*UI).mo.busy && last.elapsed().as_secs_f32() < 0.006 && t.elapsed().as_secs_f32() < 0.006 {
                     next_frame();
                 }
                 last = Instant::now();
@@ -5597,7 +5977,7 @@ unsafe fn create() -> Option<HWND> {
     let Ok(hwnd) = CreateWindowExW(
         WINDOW_EX_STYLE(0),
         UI_CLASS,
-        w!("OpenClip"),
+        w!("Reika"),
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
@@ -5628,6 +6008,7 @@ unsafe fn create() -> Option<HWND> {
     let _ = SetWindowPos(hwnd, None, q.left + (sw - w) / 2, q.top + (sh - h) / 2, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     let ui = &mut *UI;
     ui.refresh();
+    ui.look_at_picture();
     SetTimer(hwnd, 1, 1000, None);
     Some(hwnd)
 }
@@ -5664,6 +6045,9 @@ pub fn shots(out: &Path, clips: &Path) {
             for _ in 0..2 {
                 s.rt.BeginDraw();
                 ui.draw(&s.canvas(g));
+                if name.contains("snow") {
+                    ui.snow.draw(&s.canvas(g), w, h);
+                }
                 s.rt.EndDraw(None, None).expect("draw");
                 let t = Instant::now();
                 while ui.imgs.len() < ui.asked.len() && t.elapsed().as_secs() < 4 {
@@ -5674,6 +6058,22 @@ pub fn shots(out: &Path, clips: &Path) {
             g.save_png(&bmp, &out.join(name)).expect("png");
         };
         let (w, h) = WIN;
+        snap(&mut ui, "01-library.png", w, h);
+        snap(&mut ui, "21-snow-library.png", w, h);
+        // The worst picture for the text, white with stripes, and an own one.
+        let white = Img { w: 640, h: 360, px: (0..640 * 360).flat_map(|i| if (i % 640 + i / 640) / 40 % 2 == 0 { [255; 4] } else { [225, 200, 255, 255] }).collect() };
+        let own = std::env::var("REIKA_TEST_PICTURE").ok().and_then(|p| open_picture(Path::new(&p), 2560).ok());
+        ui.s.backdrop = true;
+        ui.s.picture = "C:\\Users\\You\\Pictures\\Mountains at night.jpg".into();
+        for (name, img) in [("bright", Some(white)), ("own", own)] {
+            let Some(i) = img else { continue };
+            ui.photo = Some((i.clone(), visible(&i.px)));
+            snap(&mut ui, &format!("21-picture-{name}-library.png"), w, h);
+            ui.go(View { page: Page::Settings, clip: None });
+            snap(&mut ui, &format!("21-picture-{name}-snow-settings.png"), w, 1300.0);
+            ui.go(View { page: Page::Library, clip: None });
+        }
+        ui.s.backdrop = false;
         snap(&mut ui, "01-library.png", w, h);
         let cards: Vec<(R, PathBuf)> = ui.hits.iter().filter_map(|x| if let Act::Open(p) = &x.1 { Some((x.0, p.clone())) } else { None }).collect();
         let Some((card, first)) = cards.get(1).cloned() else {
@@ -5696,6 +6096,12 @@ pub fn shots(out: &Path, clips: &Path) {
         snap(&mut ui, "05-library-small.png", MIN.0, MIN.1);
         ui.picked = cards.iter().skip(1).take(3).map(|c| c.1.clone()).collect();
         snap(&mut ui, "05-library-select.png", w, h);
+        let b = cards[1].1.clone();
+        ui.menu = Some((520.0, 260.0, Menu::Clip(b)));
+        snap(&mut ui, "02-library-selected-menu.png", w, h);
+        ui.menu = Some((520.0, 260.0, Menu::Hosts(vec![cards[1].1.clone()])));
+        snap(&mut ui, "02-library-hosts.png", w, h);
+        (ui.menu, ui.menu_was) = (None, None);
         ui.confirm = Some(ui.picked.iter().cloned().collect());
         snap(&mut ui, "05-library-delete.png", w, h);
         (ui.confirm, ui.confirm_was) = (None, None);
@@ -5781,7 +6187,7 @@ pub fn shots(out: &Path, clips: &Path) {
         samples(&mut ui);
         ui.s.sound_device = "b".into();
         snap(&mut ui, "09-settings.png", w, h);
-        let folder = std::mem::replace(&mut ui.s.folder, "C:\\Users\\You\\Videos\\OpenClip".into());
+        let folder = std::mem::replace(&mut ui.s.folder, "C:\\Users\\You\\Videos\\Reika".into());
         snap(&mut ui, "09-settings-all.png", w, 1040.0);
         ui.s.games = vec![("D:\\Games\\Little Farm\\farm.exe".into(), "Little Farm".into()), ("D:\\Games\\Night\\night-win64.exe".into(), "A game with a very long name that does not fit in here".into())];
         snap(&mut ui, "09-settings-games.png", w, 1100.0);
@@ -5793,8 +6199,11 @@ pub fn shots(out: &Path, clips: &Path) {
         ui.s.games.clear();
         ui.s.folder = folder;
         ui.s.screen = "2".into();
+        ui.s.desktop = true;
         snap(&mut ui, "09-settings-min-width.png", MIN.0, 1340.0);
         ui.s.screen = String::new();
+        snap(&mut ui, "09-settings-desktop.png", w, 1040.0);
+        ui.s.desktop = false;
         let b = ui.device_at[0];
         ui.menu = Some((b.right() - DEVICE_W, b.bottom() + 4.0, Menu::Devices(false)));
         snap(&mut ui, "09-settings-devices.png", w, h);
@@ -5916,7 +6325,7 @@ pub fn shots(out: &Path, clips: &Path) {
         ui.g.save_png(&bmp, &out.join("14-tray-menu.png")).expect("png");
 
         // All popups on one picture, on a bright and dark ground like a game.
-        let (pw, ph) = (640.0, 630.0);
+        let (pw, ph) = (640.0, 730.0);
         let (bmp, s) = ui.g.offscreen((pw * K) as u32, (ph * K) as u32, K).expect("offscreen");
         let c = s.canvas(&ui.g);
         s.rt.BeginDraw();
@@ -5924,7 +6333,7 @@ pub fn shots(out: &Path, clips: &Path) {
         c.fill_v(r(0.0, 0.0, pw, ph), 0.0, C(0x8496a3, 1.0), C(0x28323a, 1.0));
         use toast::{Kind, Toast};
         let img = ui.imgs.get(&first).cloned();
-        for (i, kind) in [Kind::Saved, Kind::Ready, Kind::Failed, Kind::Hotkey, Kind::Stopped, Kind::Again, Kind::Update, Kind::Filming, Kind::Filmed, Kind::FilmFull, Kind::FilmFailed, Kind::FilmKept].into_iter().enumerate() {
+        for (i, kind) in [Kind::Saved, Kind::Ready, Kind::Failed, Kind::NoGame, Kind::Hotkey, Kind::Stopped, Kind::Again, Kind::Update, Kind::Filming, Kind::Filmed, Kind::FilmFull, Kind::FilmFailed, Kind::FilmKept].into_iter().enumerate() {
             let t = Toast { kind, img: img.clone(), len: Some(30.0), hotkey: "F8".into(), keys: "F8 30 s, F9 2 min".into(), record: Some("Ctrl+F8".into()) };
             let (x, y) = (16.0 + (i % 2) as f32 * 300.0, 4.0 + (i / 2) as f32 * 100.0);
             c.set_origin(x, y);
@@ -5982,7 +6391,7 @@ mod tests {
     fn fits_all_sizes() {
         unsafe {
             start_media();
-            let dir = std::env::temp_dir().join("openclip-no-clips");
+            let dir = std::env::temp_dir().join("reika-no-clips");
             let mut ui = Ui::new(HWND::default(), Settings { folder: dir, ..Default::default() }).unwrap();
             ui.mo.still = true;
             ui.state = 2;
@@ -6144,12 +6553,107 @@ mod tests {
         }
     }
 
+    /// The choices for the look and for the screen reach the file, and a picture reaches the window.
+    #[test]
+    #[ignore]
+    fn click_the_look() {
+        unsafe {
+            start_media();
+            let dir = std::env::temp_dir().join(format!("reika-look-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("Night sky.png");
+            let g = Gfx::new().unwrap();
+            let (bmp, s) = g.offscreen(3000, 1500, 1.0).unwrap();
+            s.rt.BeginDraw();
+            s.canvas(&g).clear(C(0x204060, 1.0));
+            s.rt.EndDraw(None, None).unwrap();
+            g.save_png(&bmp, &file).unwrap();
+            Settings { folder: dir.clone(), picture: file.clone(), ..Default::default() }.save().unwrap();
+            let h = create().expect("window");
+            let ui = &mut *UI;
+            let _ = SetWindowPos(h, None, 0, 0, 1200, 1500, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            ui.paint();
+            click(h, |a| *a == Act::Go(Page::Settings));
+            settle();
+            assert!(ui.photo.is_none() && !ui.hits.iter().any(|q| q.1 == Act::PictureFile || q.1 == Act::ScreenAuto));
+            click(h, |a| *a == Act::Backdrop(1));
+            let t = Instant::now();
+            while ui.photo.is_none() && t.elapsed().as_secs() < 5 {
+                pump(10);
+            }
+            println!("picture after {} ms", t.elapsed().as_millis());
+            let b = ui.photo.as_ref().expect("picture");
+            assert_eq!((b.0.w, b.0.h, b.1), (2560, 1280, 0.4));
+            settle();
+            assert!(Settings::load().backdrop && Settings::load().picture == file && ui.hits.iter().any(|q| q.1 == Act::PictureFile));
+            click(h, |a| *a == Act::Snow);
+            assert!(!Settings::load().snow && !ui.snowy());
+            click(h, |a| *a == Act::Whole(1));
+            settle();
+            click(h, |a| *a == Act::ScreenAuto);
+            assert!(Settings::load().desktop && !Settings::load().screen.is_empty());
+            // Black again, but the picture is not forgotten.
+            click(h, |a| *a == Act::Backdrop(0));
+            settle();
+            assert!(!Settings::load().backdrop && Settings::load().picture == file);
+            // The file is gone: a message, and black.
+            std::fs::remove_dir_all(&dir).unwrap();
+            ui.back_of = PathBuf::new();
+            click(h, |a| *a == Act::Backdrop(1));
+            let t = Instant::now();
+            while ui.note.is_none() && t.elapsed().as_secs() < 5 {
+                pump(10);
+            }
+            assert!(ui.photo.is_none() && ui.note.as_ref().map_or(false, |n| n.2));
+            let _ = std::fs::remove_file(Settings::path());
+        }
+    }
+    /// What one step of the snow costs, and what the whole window would cost. In a hidden window.
+    #[test]
+    #[ignore]
+    fn snow_cost() {
+        unsafe {
+            let dir = PathBuf::from(std::env::var("REIKA_TEST_CLIPS").expect("REIKA_TEST_CLIPS"));
+            let _h = create().expect("window");
+            let ui = &mut *UI;
+            ui.s = Settings { folder: dir, volume: 0, ..Default::default() };
+            ui.rescan();
+            ui.paint();
+            pump(1200);
+            let cpu = || {
+                let mut t = [windows::Win32::Foundation::FILETIME::default(); 4];
+                let [a, b, c, d] = &mut t;
+                let _ = windows::Win32::System::Threading::GetProcessTimes(windows::Win32::System::Threading::GetCurrentProcess(), a, b, c, d);
+                [t[2], t[3]].map(|t| (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64).iter().sum::<u64>() as f32 / 1e4
+            };
+            for page in [Page::Library, Page::Settings] {
+                ui.show(View { page, clip: None });
+                ui.paint();
+                settle();
+                for snow in [false, true] {
+                    let s = ui.surf.take().unwrap();
+                    s.rt.BeginDraw();
+                    s.keep_base();
+                    s.rt.EndDraw(None, None).unwrap();
+                    ui.surf = Some(s);
+                    let (t, n) = (cpu(), 300);
+                    for _ in 0..n {
+                        if snow { ui.small_step(false, true) } else { ui.paint() }
+                        std::thread::sleep(std::time::Duration::from_millis(15));
+                    }
+                    println!("{page:?}, {}: {:.2} ms of the CPU each", if snow { "a step of the snow" } else { "the whole window" }, (cpu() - t) / n as f32);
+                    assert!(ui.surf.is_some());
+                }
+            }
+        }
+    }
+
     /// Time for one picture in each view, in a hidden window. Uses the same folder as `click_through`.
     #[test]
     #[ignore]
     fn paint_time() {
         unsafe {
-            let dir = PathBuf::from(std::env::var("OPENCLIP_TEST_CLIPS").expect("OPENCLIP_TEST_CLIPS"));
+            let dir = PathBuf::from(std::env::var("REIKA_TEST_CLIPS").expect("REIKA_TEST_CLIPS"));
             let h = create().expect("window");
             let ui = &mut *UI;
             ui.s = Settings { folder: dir, volume: 0, ..Default::default() };
@@ -6233,13 +6737,13 @@ mod tests {
         }
     }
 
-    /// The first view change right after the start, as after a click on the tray icon. `OPENCLIP_PAGE` = editor or settings.
+    /// The first view change right after the start, as after a click on the tray icon. `REIKA_PAGE` = editor or settings.
     #[test]
     #[ignore]
     fn first_change() {
         unsafe {
-            let dir = PathBuf::from(std::env::var("OPENCLIP_TEST_CLIPS").expect("OPENCLIP_TEST_CLIPS"));
-            let page = if std::env::var("OPENCLIP_PAGE").map_or(false, |p| p == "settings") { Page::Settings } else { Page::Editor };
+            let dir = PathBuf::from(std::env::var("REIKA_TEST_CLIPS").expect("REIKA_TEST_CLIPS"));
+            let page = if std::env::var("REIKA_PAGE").map_or(false, |p| p == "settings") { Page::Settings } else { Page::Editor };
             let t = Instant::now();
             let mut last = 0.0;
             let mut lap = |name: &str| {
@@ -6295,7 +6799,7 @@ mod tests {
     #[ignore]
     fn real_motion() {
         unsafe {
-            let dir = PathBuf::from(std::env::var("OPENCLIP_TEST_CLIPS").expect("OPENCLIP_TEST_CLIPS"));
+            let dir = PathBuf::from(std::env::var("REIKA_TEST_CLIPS").expect("REIKA_TEST_CLIPS"));
             let h = create().expect("window");
             let ui = &mut *UI;
             ui.s = Settings { folder: dir, volume: 0, ..Default::default() };
@@ -6348,13 +6852,13 @@ mod tests {
     #[ignore]
     fn buffer_fills() {
         unsafe {
-            let c = WNDCLASSW { lpfnWndProc: Some(fake), lpszClassName: w!("openclip_fake"), ..Default::default() };
+            let c = WNDCLASSW { lpfnWndProc: Some(fake), lpszClassName: w!("reika_fake"), ..Default::default() };
             RegisterClassW(&c);
-            let f = CreateWindowExW(WINDOW_EX_STYLE(0), w!("openclip_fake"), w!("fake"), WS_OVERLAPPED, 0, 0, 0, 0, None, None, None, None).unwrap();
+            let f = CreateWindowExW(WINDOW_EX_STYLE(0), w!("reika_fake"), w!("fake"), WS_OVERLAPPED, 0, 0, 0, 0, None, None, None, None).unwrap();
             FAKE.with(|x| x.set(Some(f.0 as isize)));
             let h = create().expect("window");
             let ui = &mut *UI;
-            ui.s = Settings { folder: std::env::temp_dir().join("openclip none"), clip_seconds: 5, ..Default::default() };
+            ui.s = Settings { folder: std::env::temp_dir().join("reika none"), clip_seconds: 5, ..Default::default() };
             let _ = SetWindowPos(h, None, -9000, 100, 1280, 800, SWP_NOZORDER | SWP_NOACTIVATE);
             let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
             let t = Instant::now();
@@ -6391,14 +6895,14 @@ mod tests {
 
     thread_local!(static STEP: Cell<f32> = const { Cell::new(0.0) });
 
-    /// Click through the whole program in a hidden window. Set OPENCLIP_TEST_CLIPS to a folder
+    /// Click through the whole program in a hidden window. Set REIKA_TEST_CLIPS to a folder
     /// with copies of clips: the test cuts and renames files in it.
     /// The pictures of all views, from the test program: this needs no release build.
     #[test]
     #[ignore]
     fn pictures() {
         let v = |n: &str| PathBuf::from(std::env::var(n).expect(n));
-        shots(&v("OPENCLIP_SHOTS"), &v("OPENCLIP_TEST_CLIPS"));
+        shots(&v("REIKA_SHOTS"), &v("REIKA_TEST_CLIPS"));
     }
 
     /// The way of a hand from one place to another: a slight curve that goes a little too far,
@@ -6428,12 +6932,12 @@ mod tests {
     }
 
     /// The pictures of the README: views, popups, tray menu, and the frames of the short film.
-    /// `docs/readme/make.py` puts them together. OPENCLIP_TEST_CLIPS has one folder for each game.
+    /// `docs/readme/make.py` puts them together. REIKA_TEST_CLIPS has one folder for each game.
     #[test]
     #[ignore]
     fn showcase() {
         let v = |n: &str| PathBuf::from(std::env::var(n).expect(n));
-        let (out, clips) = (v("OPENCLIP_SHOTS"), v("OPENCLIP_TEST_CLIPS"));
+        let (out, clips) = (v("REIKA_SHOTS"), v("REIKA_TEST_CLIPS"));
         unsafe {
             start_media();
             let _ = std::fs::create_dir_all(out.join("film"));
@@ -6499,7 +7003,7 @@ mod tests {
             ui.s.mic = true;
             let k = ui.s.next_key();
             ui.s.more.extend(k);
-            let folder = std::mem::replace(&mut ui.s.folder, "C:\\Users\\You\\Videos\\OpenClip".into());
+            let folder = std::mem::replace(&mut ui.s.folder, "C:\\Users\\You\\Videos\\Reika".into());
             super::samples(&mut ui);
             // High enough for the whole page.
             snap(&mut ui, "settings.png", (WIN.0, 1092.0), big);
@@ -6527,7 +7031,7 @@ mod tests {
             alone("sounds.png", ui.w, ui.h, &mut |c| ui.draw_menu(c));
             (ui.menu, ui.menu_was, ui.has, ui.parts) = (None, None, [false; 3], [(1.0, true); 3]);
             (ui.w, ui.h) = size;
-            if std::env::var("OPENCLIP_NO_FILM").is_ok() {
+            if std::env::var("REIKA_NO_FILM").is_ok() {
                 return;
             }
 
@@ -6702,7 +7206,7 @@ mod tests {
     fn sound_menu() {
         unsafe {
             // A folder with one clip that has separate sounds.
-            let dir = PathBuf::from(std::env::var("OPENCLIP_TEST_CLIPS").expect("OPENCLIP_TEST_CLIPS"));
+            let dir = PathBuf::from(std::env::var("REIKA_TEST_CLIPS").expect("REIKA_TEST_CLIPS"));
             Settings { folder: dir, ..Default::default() }.save().unwrap();
             let h = create().expect("window");
             let ui = &mut *UI;
@@ -6750,7 +7254,7 @@ mod tests {
             }
             assert!(ui.shared.is_some() && ui.note.is_none());
             println!("for Discord after {} ms, {:?}", t.elapsed().as_millis(), steps);
-            let copies = std::fs::read_dir(std::env::temp_dir().join("OpenClip")).unwrap().flatten().map(|f| f.path().join("OpenClip sounds.mp4"));
+            let copies = std::fs::read_dir(std::env::temp_dir().join("Reika")).unwrap().flatten().map(|f| f.path().join("Reika sounds.mp4"));
             let small = copies.filter(|f| f.exists()).last().unwrap();
             assert!(std::fs::metadata(&small).unwrap().len() < 20_000_000 && crate::cut::parts(&small) == [false; 3]);
             pump(2000);
@@ -6777,7 +7281,7 @@ mod tests {
     #[ignore]
     fn close_waits() {
         unsafe {
-            Settings { folder: std::env::temp_dir().join("openclip-no-clips"), ..Default::default() }.save().unwrap();
+            Settings { folder: std::env::temp_dir().join("reika-no-clips"), ..Default::default() }.save().unwrap();
             let h = create().expect("window");
             let ui = &mut *UI;
             ui.sharing = Some((PathBuf::from("a.mp4"), 0.5));
@@ -6807,7 +7311,7 @@ mod tests {
             ui.act(Act::Fav("C:\\c.mp4".into()));
             assert!(ui.favs.is_empty() && ui.note.as_ref().unwrap().2);
             // A new name would take the star away.
-            let clip = std::env::temp_dir().join("openclip rename test.mp4");
+            let clip = std::env::temp_dir().join("reika rename test.mp4");
             std::fs::write(&clip, "x").unwrap();
             ui.view.clip = Some(clip.clone());
             ui.rename("other");
@@ -6837,7 +7341,7 @@ mod tests {
             assert!(ui.s != was && Settings::load() == ui.s);
             std::fs::remove_file(&file).unwrap();
             // The window comes back for a cut that has hidden pictures.
-            if let Ok(f) = std::env::var("OPENCLIP_TEST_HIDES") {
+            if let Ok(f) = std::env::var("REIKA_TEST_HIDES") {
                 assert!(crate::cut::hides(Path::new(&f), true));
                 (ui.closing, ui.saving) = (true, true);
                 ui.tell.send(Done::Cut("C:\\old.mp4".into(), Some(f.into()), false)).unwrap();
@@ -6854,7 +7358,7 @@ mod tests {
     #[ignore]
     fn missing_games() {
         unsafe {
-            Settings { folder: std::env::temp_dir().join("openclip-no-clips"), ..Default::default() }.save().unwrap();
+            Settings { folder: std::env::temp_dir().join("reika-no-clips"), ..Default::default() }.save().unwrap();
             let h = create().expect("window");
             let ui = &mut *UI;
             let _ = SetWindowPos(h, None, 0, 0, 1200, 1500, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
@@ -6887,7 +7391,7 @@ mod tests {
     #[ignore]
     fn click_through() {
         unsafe {
-            let dir = PathBuf::from(std::env::var("OPENCLIP_TEST_CLIPS").expect("OPENCLIP_TEST_CLIPS"));
+            let dir = PathBuf::from(std::env::var("REIKA_TEST_CLIPS").expect("REIKA_TEST_CLIPS"));
             let s = Settings { folder: dir.clone(), ..Default::default() };
             s.save().unwrap();
             let h = create().expect("window");
@@ -6946,6 +7450,9 @@ mod tests {
             click(h, |a| *a == Act::Height(720));
             click(h, |a| *a == Act::Mic);
             // The new screen, the sound devices, and the rest of the choices.
+            click(h, |a| *a == Act::Whole(1));
+            assert!(Settings::load().desktop);
+            settle();
             let all = screens::list();
             assert_eq!(ui.screens, all);
             for q in &all {
@@ -7076,7 +7583,7 @@ mod tests {
             mouse(h, WM_MOUSEMOVE, q.x + 30.0, q.y + 30.0);
             settle();
             assert!(!ui.hits.iter().any(|x| matches!(&x.1, Act::Fav(_) | Act::Play)), "only the menu button on a card");
-            let m = place(|a| matches!(a, Act::Menu(_)));
+            let m = place(|a| matches!(a, Act::Menu(p) if *p == first));
             let up = |ui: &mut Ui| ui.mo.value(("up", &first));
             let (mx, my) = (m.x + 12.0, m.y + 12.0);
             for w in [WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP] {
@@ -7098,6 +7605,49 @@ mod tests {
             ui.favs.clear();
             key(0x46);
             assert!(ui.menu.is_none() && ui.favs.contains(&first));
+
+            // The menu of a selected clip is for all of them, and that of another clip is not.
+            {
+                let l: Vec<PathBuf> = ui.found().into_iter().map(|c| c.path).collect();
+                if l.len() > 2 {
+                    ui.pick(l[0].clone(), true);
+                    ui.pick(l[1].clone(), true);
+                    assert_eq!(ui.picked.len(), 2);
+                    let has = |ui: &Ui, p: &PathBuf, a: Act| ui.lines(&Menu::Clip(p.clone())).1.iter().any(|l| matches!(l, Line::Item(_, _, b, ..) if *b == a));
+                    assert!(has(ui, &l[0], Act::DeletePicked) && has(ui, &l[1], Act::Link(ui.picked_list())) && !has(ui, &l[2], Act::DeletePicked));
+                    // "Create link" only asks where. Nothing leaves the PC before the answer.
+                    ui.menu = Some((50.0, 60.0, Menu::Clip(l[0].clone())));
+                    key(0x4c);
+                    assert!(matches!(&ui.menu, Some((x, y, Menu::Hosts(v))) if (*x, *y) == (50.0, 60.0) && *v == ui.picked_list()) && ui.linking.is_none());
+                    let hosts: Vec<Act> = ui.lines(&ui.menu.clone().unwrap().2).1.into_iter().filter_map(|l| if let Line::Item(_, _, a, ..) = l { Some(a) } else { None }).collect();
+                    assert_eq!(hosts.len(), crate::link::HOSTS.len());
+                    assert!(hosts.iter().enumerate().all(|(i, a)| *a == Act::LinkAt(ui.picked_list(), i)));
+                    // The websites are only for one clip. The file for them is made, and nothing is uploaded.
+                    let sites = ui.lines(&Menu::Hosts(vec![l[0].clone()])).1.into_iter().filter(|x| matches!(x, Line::Item(_, _, Act::LinkSite(p, _), ..) if *p == l[0])).count();
+                    assert_eq!(sites, crate::link::SITES.len());
+                    ui.act(Act::LinkSite(l[0].clone(), 0));
+                    assert!(ui.sharing.is_some() && ui.linking.is_none());
+                    let t = Instant::now();
+                    while ui.sharing.is_some() && t.elapsed().as_secs() < 30 {
+                        pump(20);
+                    }
+                    assert!(ui.sharing.is_none(), "the file for the website is not ready");
+                    assert!(ui.note.as_ref().map_or(false, |n| n.0.contains("to Streamable")));
+                    ui.act(Act::CloseMenu);
+                    assert!(ui.menu.is_none() && ui.linking.is_none());
+                    ui.favs.clear();
+                    ui.act(Act::FavPicked);
+                    assert!(ui.favs.contains(&l[0]) && ui.favs.contains(&l[1]) && !ui.favs.contains(&l[2]));
+                    ui.act(Act::FavPicked);
+                    assert!(ui.favs.is_empty());
+                    ui.act(Act::PickNone);
+                    // Shift starts from the beginning again.
+                    ui.pick(l[2].clone(), true);
+                    assert_eq!(ui.picked.len(), 1);
+                    ui.act(Act::PickNone);
+                    ui.act(Act::Fav(first.clone()));
+                }
+            }
 
             // Select clips and delete them. "Cancel" deletes nothing.
             let files: Vec<PathBuf> = (0..3).map(|i| dir.join(format!("delete {i}.mp4"))).collect();
@@ -7155,7 +7705,7 @@ mod tests {
             ui.act(Act::Limit(0));
             ui.undo = None;
             // A clip on a place without a recycle bin needs a second question, and a double click is no answer.
-            if let Ok(d) = std::env::var("OPENCLIP_TEST_NO_BIN") {
+            if let Ok(d) = std::env::var("REIKA_TEST_NO_BIN") {
                 let far = PathBuf::from(d).join("far.mp4");
                 std::fs::copy(&ui.clips[0].path, &far).unwrap();
                 ui.act(Act::Delete(far.clone()));

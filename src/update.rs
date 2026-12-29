@@ -1,5 +1,5 @@
 //! Is there a newer version on GitHub? And how it comes to this PC.
-//! The recorder never runs this code: the window and a short helper process (`openclip.exe --update`) do.
+//! The recorder never runs this code: the window and a short helper process (`reika.exe --update`) do.
 //! Nothing about the user or the PC is sent. The question is only: what is the newest release?
 
 use crate::app::{wide, WINDOW_CLASS, WM_APP_COMMAND, WM_APP_EVENT};
@@ -13,10 +13,13 @@ use windows::Win32::Networking::WinHttp::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-/// The place of the releases. A test build can take another one.
-const PLACE: &str = match option_env!("OPENCLIP_UPDATE_URL") {
-    Some(u) => u,
-    None => "https://github.com/m0r1s/openclip/releases",
+/// The releases of Reika: "https://github.com/<name>/<repository>/releases". None = there are no updates.
+/// Never the original project (m0r1s/openclip): its program has no auto clip and would replace this one.
+const HOME: Option<&str> = Some("https://github.com/fateoftheworldlol/reika/releases");
+/// A test build can take another place.
+const PLACE: Option<&str> = match option_env!("REIKA_UPDATE_URL") {
+    Some(u) => Some(u),
+    None => HOME,
 };
 /// The program has 1.4 MB. A much larger answer is wrong.
 const MOST: usize = 64 << 20;
@@ -61,10 +64,10 @@ fn newer(url: &str, now: &str) -> Option<String> {
 }
 
 /// A handle of WinHTTP that closes itself.
-struct Net(*mut core::ffi::c_void);
+pub struct Net(pub *mut core::ffi::c_void);
 
 impl Net {
-    fn new(h: *mut core::ffi::c_void) -> Result<Net> {
+    pub fn new(h: *mut core::ffi::c_void) -> Result<Net> {
         if h.is_null() { Err(Error::from_win32()) } else { Ok(Net(h)) }
     }
 }
@@ -97,7 +100,7 @@ unsafe fn ask(url: &str, step: Option<&dyn Fn(f32)>, packed: bool) -> Result<(St
     let (host, port) = host.split_once(':').map_or((host, if secure { 443 } else { 80 }), |(h, p)| (h, p.parse().unwrap_or(0)));
     let (host, path) = (wide(host), wide(&format!("/{path}")));
     // The older ways to find a proxy are not needed since Windows 8.1.
-    let net = Net::new(WinHttpOpen(w!("OpenClip"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0))?;
+    let net = Net::new(WinHttpOpen(w!("Reika"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0))?;
     WinHttpSetTimeouts(net.0, 10_000, 10_000, 10_000, 15_000)?;
     let con = Net::new(WinHttpConnect(net.0, PCWSTR(host.as_ptr()), port, 0))?;
     let flags = if secure { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) };
@@ -149,7 +152,11 @@ unsafe fn ask(url: &str, step: Option<&dyn Fn(f32)>, packed: bool) -> Result<(St
 
 /// Ask GitHub for the newest release. It answers with a redirect to `.../tag/v1.2.3`.
 pub fn look() -> State {
-    match unsafe { get(&format!("{PLACE}/latest"), None) } {
+    PLACE.map_or(State::Newest, look_at)
+}
+
+fn look_at(place: &str) -> State {
+    match unsafe { get(&format!("{place}/latest"), None) } {
         Ok((url, _)) => newer(&url, VERSION).map_or(State::Newest, State::New),
         Err(e) => {
             crate::log::note(format!("No answer from GitHub about updates: {e}"));
@@ -195,9 +202,13 @@ fn swap(exe: &Path, new: &Path, old: &Path) -> std::io::Result<()> {
 
 /// Load the version, check it and put it in the place of this program. True when it is there.
 pub fn install(version: &str, step: &dyn Fn(f32)) -> bool {
-    let Some([exe, new, old]) = files() else { return false };
+    let (Some(place), Some(files)) = (PLACE, files()) else { return false };
+    install_from(place, files, version, step)
+}
+
+fn install_from(place: &str, [exe, new, old]: [PathBuf; 3], version: &str, step: &dyn Fn(f32)) -> bool {
     let all = || -> std::result::Result<(), String> {
-        let (_, data) = unsafe { get(&format!("{PLACE}/download/v{version}/openclip.exe"), Some(step)) }.map_err(|e| format!("download: {e}"))?;
+        let (_, data) = unsafe { get(&format!("{place}/download/v{version}/reika.exe"), Some(step)) }.map_err(|e| format!("download: {e}"))?;
         if !data.starts_with(b"MZ") {
             return Err("the download is no program".into());
         }
@@ -293,7 +304,7 @@ mod tests {
 
     #[test]
     fn swap_and_back() {
-        let d = std::env::temp_dir().join(format!("openclip-swap-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("reika-swap-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         let [exe, new, old] = ["a.exe", "a-update.exe", "a-before-update.exe"].map(|n| d.join(n));
         std::fs::write(&exe, "1").unwrap();
@@ -335,6 +346,49 @@ mod tests {
             assert!(get(&format!("{at}/short"), Some(&|_| {})).is_err());
             assert!(get(&format!("{at}/none"), None).is_err());
         }
+    }
+
+    /// The updates never come from the original project.
+    #[test]
+    fn own_place() {
+        assert!(PLACE.map_or(true, |p| !p.contains("m0r1s") && p.ends_with("/releases")));
+    }
+
+    /// The whole way with the real program REIKA_TEST_PROGRAM: ask, load, start it once, change the files.
+    #[test]
+    #[ignore]
+    fn takes_an_update() {
+        let program = std::fs::read(std::env::var("REIKA_TEST_PROGRAM").unwrap()).unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = format!("http://{}", l.local_addr().unwrap());
+        let data = program.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let mut s = s.unwrap();
+                let mut b = [0; 4096];
+                let n = s.read(&mut b).unwrap_or(0);
+                let q = String::from_utf8_lossy(&b[..n]).into_owned();
+                let (head, body): (String, &[u8]) = match q.split(' ').nth(1).unwrap_or("") {
+                    "/latest" => ("302 Found\r\nLocation: /tag/v9.8.7\r\nContent-Length: 0".into(), b""),
+                    "/tag/v9.8.7" => ("200 OK\r\nContent-Length: 0".into(), b""),
+                    // The same file for a wrong version too: "--is" must find that.
+                    p if p.starts_with("/download/v") && p.ends_with("/reika.exe") => (format!("200 OK\r\nContent-Length: {}", data.len()), &data),
+                    _ => ("404 Not Found\r\nContent-Length: 0".into(), b""),
+                };
+                let _ = s.write_all(format!("HTTP/1.1 {head}\r\nConnection: close\r\n\r\n").as_bytes()).and_then(|_| s.write_all(body));
+            }
+        });
+        assert_eq!(look_at(&at), State::New("9.8.7".into()));
+        let d = std::env::temp_dir().join(format!("reika-update-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = ["reika.exe", "reika-update.exe", "reika-before-update.exe"].map(|n| d.join(n));
+        std::fs::write(&f[0], "before").unwrap();
+        // It says that it is another version: nothing changes, and nothing is left.
+        assert!(!install_from(&at, f.clone(), "9.8.7", &|_| {}));
+        assert!(std::fs::read(&f[0]).unwrap() == b"before" && !f[1].exists());
+        assert!(install_from(&at, f.clone(), VERSION, &|_| {}));
+        assert!(std::fs::read(&f[0]).unwrap() == program && std::fs::read(&f[2]).unwrap() == b"before" && !f[1].exists());
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     /// Needs the internet.

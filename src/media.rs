@@ -10,7 +10,8 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::SystemTime;
 use windows::core::{implement, w, Error, Interface, Result, HRESULT, BSTR, PCWSTR, PROPVARIANT};
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::Media::MediaFoundation::*;
@@ -322,7 +323,7 @@ pub unsafe fn trim(path: &Path, a: f64, b: f64, how: &Sound, over: bool) -> Resu
     let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     // A cut of "x cut 2" is "x cut 3".
     let base = stem.rfind(" cut").filter(|i| stem[i + 4..].trim().bytes().all(|b| b.is_ascii_digit())).map_or(&stem[..], |i| &stem[..i]);
-    let label = crate::games::label(path);
+    let (label, kills) = (crate::games::label(path), crate::games::kills_in(&crate::games::kills(path), a, b));
     // An mkv file becomes an mp4 file.
     let mut out = path.with_extension("mp4");
     let mut i = 1;
@@ -331,7 +332,7 @@ pub unsafe fn trim(path: &Path, a: f64, b: f64, how: &Sound, over: bool) -> Resu
         i += 1;
     }
     // Not a clip name: the library does not show it.
-    let tmp = path.with_file_name(own_name("openclip-part"));
+    let tmp = path.with_file_name(own_name("reika-part"));
     let r = make_cut(path, &tmp, a, b, how).and_then(|test| {
         // Never give the user a clip without a picture, and never replace a good clip by it.
         if !same_picture(path, &tmp, a, test) {
@@ -362,6 +363,9 @@ pub unsafe fn trim(path: &Path, a: f64, b: f64, how: &Sound, over: bool) -> Resu
         if let Some(g) = label {
             let _ = crate::games::set(&out, &g);
         }
+        if !kills.is_empty() {
+            let _ = crate::games::set_kills(&out, &kills);
+        }
         // The place in the library stays. One second more, so Windows makes a new thumbnail.
         if let (true, Some(t), Ok(f)) = (over, time, std::fs::File::options().write(true).open(&out)) {
             let _ = f.set_modified(t + std::time::Duration::from_secs(1));
@@ -375,7 +379,7 @@ pub unsafe fn trim(path: &Path, a: f64, b: f64, how: &Sound, over: bool) -> Resu
 /// A name for a file that is only there for a moment. Two processes can work in the same folder.
 pub fn own_name(ext: &str) -> String {
     static NR: AtomicU32 = AtomicU32::new(0);
-    format!("openclip-{}-{}.{ext}", std::process::id(), NR.fetch_add(1, Ordering::Relaxed))
+    format!("reika-{}-{}.{ext}", std::process::id(), NR.fetch_add(1, Ordering::Relaxed))
 }
 
 /// Returns the time of a keyframe in the new file.
@@ -657,7 +661,7 @@ pub unsafe fn loud(path: &Path, a: f64, b: f64) -> Result<bool> {
     bad.map_or(Ok(false), Err)
 }
 
-/// The streams that together are the complete sound. Empty: there are fewer than two, or the clip is from OpenClip.
+/// The streams that together are the complete sound. Empty: there are fewer than two, or the clip is from Reika.
 /// Windows plays only the last track. In clips of other programs that can be the microphone alone.
 unsafe fn tracks_to_play(path: &Path, go_on: &dyn Fn() -> bool) -> Result<Vec<u32>> {
     if crate::cut::parts(path).contains(&true) {
@@ -1006,24 +1010,42 @@ impl IMFMediaEngineNotify_Impl for Notify_Impl {
 struct Engine {
     e: IMFMediaEngine,
     wic: IWICImagingFactory,
+    /// The graphics card decodes. Without it the processor does: 4 cores for a clip with 120 pictures per second.
+    card: Option<ID3D11Device>,
 }
 
 unsafe impl Send for Engine {}
 unsafe impl Sync for Engine {}
 
-type Bitmap = Option<(IWICBitmap, u32, u32)>;
+/// How many pictures can be on their way from the graphics card at the same time.
+const WAY: usize = 3;
+
+/// The pictures on their way from the player to the window.
+#[derive(Default)]
+struct Held {
+    bmp: Option<(IWICBitmap, u32, u32)>,
+    /// Where the graphics card draws the picture, and the copies that the processor can read.
+    tex: Option<(ID3D11Texture2D, [ID3D11Texture2D; WAY], u32, u32)>,
+    /// So many pictures are in there that the window does not have yet, and where the oldest one is.
+    coming: Cell<usize>,
+    oldest: Cell<usize>,
+}
 
 impl Engine {
-    unsafe fn new(path: &Path, hwnd: isize, msg: u32, fx: Louder) -> Result<Engine> {
+    unsafe fn new(path: &Path, hwnd: isize, msg: u32, fx: Louder, fast: bool) -> Result<Engine> {
         let f: IMFMediaEngineClassFactory = CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)?;
         let mut attr = None;
-        MFCreateAttributes(&mut attr, 2)?;
+        MFCreateAttributes(&mut attr, 3)?;
         let attr = attr.unwrap();
+        let card = if fast { Some(crate::share::card()?) } else { None };
+        if let Some((_, m)) = &card {
+            attr.SetUnknown(&MF_MEDIA_ENGINE_DXGI_MANAGER, m)?;
+        }
         let n: IMFMediaEngineNotify = Notify { hwnd, msg }.into();
         attr.SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &n)?;
         attr.SetUINT32(&MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM.0 as u32)?;
         let e = f.CreateInstance(0, &attr)?;
-        let me = Engine { e, wic: CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? };
+        let me = Engine { e, wic: CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?, card: card.map(|c| c.0) };
         // Tests make no sound.
         me.e.SetMuted(cfg!(test))?;
         let fx: IMFTransform = fx.into();
@@ -1049,24 +1071,81 @@ impl Engine {
         let _ = self.e.SetMuted(cfg!(test) || percent == 0);
         let _ = self.e.SetVolume(percent.min(100) as f64 / 100.0);
     }
-    unsafe fn copy(&self, last: &mut Bitmap, frame: &mut Option<Img>) -> Result<()> {
+    /// Take the picture of this moment out of the player. `bring` gives it to the window.
+    unsafe fn take(&self, held: &mut Held) -> Result<()> {
         let (mut w, mut h) = (0, 0);
         self.e.GetNativeVideoSize(Some(&mut w), Some(&mut h))?;
         if w == 0 || h == 0 {
             return Err(no_video());
         }
-        if !matches!(last, Some(b) if (b.1, b.2) == (w, h)) {
-            *last = Some((self.wic.CreateBitmap(w, h, &GUID_WICPixelFormat32bppBGRA, WICBitmapCacheOnLoad)?, w, h));
-        }
-        let bmp = &last.as_ref().unwrap().0;
         let dst = RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 };
-        self.e.TransferVideoFrame(bmp, None, &dst, None)?;
-        // Use the memory of the last picture again.
-        let mut px = frame.take().map(|f| f.px).unwrap_or_default();
-        px.resize((w * h * 4) as usize, 0);
-        bmp.CopyPixels(std::ptr::null(), w * 4, &mut px)?;
-        *frame = Some(Img { w, h, px });
+        if let Some(d) = &self.card {
+            if !matches!(&held.tex, Some(t) if (t.2, t.3) == (w, h)) {
+                held.coming.set(0);
+                let make = |usage, bind: u32, cpu: u32| -> Result<ID3D11Texture2D> {
+                    let desc = D3D11_TEXTURE2D_DESC { Width: w, Height: h, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: usage, BindFlags: bind, CPUAccessFlags: cpu, MiscFlags: 0 };
+                    let mut t = None;
+                    d.CreateTexture2D(&desc, None, Some(&mut t))?;
+                    t.ok_or(no_video())
+                };
+                let out = || make(D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0 as u32);
+                held.tex = Some((make(D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET.0 as u32, 0)?, [out()?, out()?, out()?], w, h));
+            }
+            let (on, out, ..) = held.tex.as_ref().unwrap();
+            self.e.TransferVideoFrame(on, None, &dst, None)?;
+            let c = d.GetImmediateContext()?;
+            c.CopyResource(&out[(held.oldest.get() + held.coming.get()) % WAY], on);
+            c.Flush();
+            held.coming.set(held.coming.get() + 1);
+        } else {
+            if !matches!(&held.bmp, Some(b) if (b.1, b.2) == (w, h)) {
+                held.bmp = Some((self.wic.CreateBitmap(w, h, &GUID_WICPixelFormat32bppBGRA, WICBitmapCacheOnLoad)?, w, h));
+            }
+            self.e.TransferVideoFrame(&held.bmp.as_ref().unwrap().0, None, &dst, None)?;
+            held.coming.set(1);
+        }
         Ok(())
+    }
+    /// True: `frame` has the new picture. A game can keep the graphics card busy, and the window must not wait for it:
+    /// without `wait` the picture comes with a later call.
+    unsafe fn bring(&self, held: &Held, frame: &mut Option<Img>, wait: bool) -> bool {
+        let n = held.coming.get();
+        if n == 0 {
+            return false;
+        }
+        // Use the memory of the last picture again.
+        let mut fill = |w: u32, h: u32, f: &mut dyn FnMut(&mut [u8]) -> Result<()>| {
+            let mut px = frame.take().map(|f| f.px).unwrap_or_default();
+            px.resize((w * h * 4) as usize, 0);
+            let ok = f(&mut px).is_ok();
+            *frame = Some(Img { w, h, px });
+            ok
+        };
+        if let (Some(d), Some((_, out, w, h))) = (&self.card, &held.tex) {
+            let Ok(c) = d.GetImmediateContext() else { return false };
+            let out = &out[held.oldest.get()];
+            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+            if let Err(e) = c.Map(out, 0, D3D11_MAP_READ, if wait { 0 } else { D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32 }, Some(&mut m)) {
+                if e.code() != windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING {
+                    held.coming.set(0);
+                }
+                return false;
+            }
+            held.coming.set(n - 1);
+            held.oldest.set((held.oldest.get() + 1) % WAY);
+            let row = *w as usize * 4;
+            let ok = fill(*w, *h, &mut |px| {
+                for (y, line) in px.chunks_exact_mut(row).enumerate() {
+                    std::ptr::copy_nonoverlapping((m.pData as *const u8).add(y * m.RowPitch as usize), line.as_mut_ptr(), row);
+                }
+                Ok(())
+            });
+            c.Unmap(out, 0);
+            return ok;
+        }
+        held.coming.set(0);
+        let Some((bmp, w, h)) = &held.bmp else { return false };
+        fill(*w, *h, &mut |px| bmp.CopyPixels(std::ptr::null(), w * 4, px))
     }
 }
 
@@ -1093,17 +1172,32 @@ struct Wish {
 
 impl Start {
     /// Make the player and wait for its first picture. Then the window gets both.
-    unsafe fn run(&self, path: &Path, hwnd: isize, msg: u32, fx: Louder) {
+    unsafe fn run(&self, path: &Path, hwnd: isize, msg: u32, fx: &dyn Fn() -> Louder) {
         let quit = || self.wish.lock().unwrap().quit;
         let mut first = None;
-        let made = if quit() { Err(no_video()) } else { Engine::new(path, hwnd, msg, fx) };
-        if let Ok(e) = &made {
+        let mut made = Err(no_video());
+        // Not every graphics card can decode every clip. Then the processor does it.
+        for fast in [true, false] {
+            if quit() || first.is_some() {
+                break;
+            }
+            #[cfg(test)]
+            if fast && std::env::var("REIKA_TEST_CPU").is_ok() {
+                continue;
+            }
+            if let Ok(e) = &made {
+                let e: &Engine = e;
+                let _ = e.e.Shutdown();
+            }
+            made = Engine::new(path, hwnd, msg, fx(), fast);
+            let Ok(e) = &made else { continue };
             let mut since = None;
             // A clip can have sound but no picture. Then it does not wait for ever.
             while !quit() && !e.broken() && since.map_or(true, |t: std::time::Instant| t.elapsed().as_millis() < 1000) {
                 if e.ready() {
                     since.get_or_insert_with(std::time::Instant::now);
-                    if e.tick() && e.copy(&mut None, &mut first).is_ok() {
+                    let mut held = Held::default();
+                    if e.tick() && e.take(&mut held).is_ok() && e.bring(&held, &mut first, true) {
                         break;
                     }
                 }
@@ -1139,7 +1233,7 @@ impl Start {
 /// Plays one clip. Each picture is copied to memory, and the window draws it.
 pub struct Player {
     start: Arc<Start>,
-    bmp: Bitmap,
+    held: Held,
     /// The last complete picture. It stays until the next one is complete.
     pub frame: Option<Img>,
     /// The jump that runs now.
@@ -1169,9 +1263,9 @@ impl Player {
         std::thread::spawn(move || unsafe {
             // No CoUninitialize: the player still needs COM after the end of this thread.
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            me.run(&file, h, msg, Louder { gain: g, parts: p, tracks: t, ty: Default::default(), held: Default::default() });
+            me.run(&file, h, msg, &|| Louder { gain: g.clone(), parts: p.clone(), tracks: t.clone(), ty: Default::default(), held: Default::default() });
         });
-        Player { start, bmp: None, frame: None, to: Cell::new(None), over: Cell::new(None), next: Cell::new(None), gain, parts, tracks, path: path.to_path_buf(), loading: Cell::new(false) }
+        Player { start, held: Held::default(), frame: None, to: Cell::new(None), over: Cell::new(None), next: Cell::new(None), gain, parts, tracks, path: path.to_path_buf(), loading: Cell::new(false) }
     }
     fn engine(&self) -> Option<&Engine> {
         self.start.engine.get()
@@ -1209,6 +1303,8 @@ impl Player {
         } else {
             self.to.set(Some(t));
             self.over.set(None);
+            // A picture from before the jump must not end it.
+            self.held.coming.set(0);
             self.tracks.go(t);
             self.parts.sound.go(t);
             let _ = e.e.SetCurrentTime(t);
@@ -1220,7 +1316,7 @@ impl Player {
     }
     /// The picture changes.
     pub unsafe fn moving(&self) -> bool {
-        self.playing() || self.seeking() || (self.ready() && self.frame.is_none())
+        self.playing() || self.seeking() || self.held.coming.get() > 0 || (self.ready() && self.frame.is_none())
     }
     pub unsafe fn playing(&self) -> bool {
         self.engine().map_or_else(|| self.start.wish.lock().unwrap().play, |e| !e.e.IsPaused().as_bool() && !e.e.IsEnded().as_bool())
@@ -1263,11 +1359,13 @@ impl Player {
         if came {
             self.frame = first;
         }
-        let new = e.tick();
+        // Too many are still on their way: the graphics card has much to do. Then the next one waits.
+        let ready = e.bring(&self.held, &mut self.frame, false);
+        let next = self.held.coming.get() < WAY && e.tick();
         if e.e.IsSeeking().as_bool() {
-            return came;
+            return came | ready;
         }
-        let new = came | (new && e.copy(&mut self.bmp, &mut self.frame).is_ok());
+        let new = came | ready | (next && e.take(&mut self.held).is_ok() && !ready && e.bring(&self.held, &mut self.frame, false));
         // Where a clip has sound but no picture, the jump ends without a new picture.
         let late = self.to.get().is_some() && self.over.get().map_or_else(|| { self.over.set(Some(std::time::Instant::now())); false }, |o| o.elapsed().as_millis() > 250);
         if new || late || self.to.get().is_none() {
@@ -1297,6 +1395,42 @@ impl Drop for Player {
 
 pub unsafe fn data_object(path: &Path) -> Result<IDataObject> {
     shell_item(path)?.BindToHandler(None, &BHID_DataObject)
+}
+
+/// Several files as one object for the clipboard. They can be in different folders.
+pub unsafe fn data_objects(paths: &[PathBuf]) -> Result<IDataObject> {
+    let mut ids = vec![];
+    for p in paths {
+        let (name, mut id) = (wide(&p.display().to_string()), std::ptr::null_mut());
+        // A clip can be gone by now. The others still go.
+        if SHParseDisplayName(PCWSTR(name.as_ptr()), None, &mut id, 0, None).is_ok() {
+            ids.push(id as *const Common::ITEMIDLIST);
+        }
+    }
+    let all = if ids.is_empty() { Err(no_video()) } else { SHCreateShellItemArrayFromIDLists(&ids) };
+    ids.iter().for_each(|i| CoTaskMemFree(Some(*i as *const _)));
+    all?.BindToHandler(None, &BHID_DataObject)
+}
+
+/// Put a text in the clipboard.
+pub unsafe fn copy_text(hwnd: HWND, t: &str) -> Result<()> {
+    use windows::Win32::System::{DataExchange::*, Memory::*};
+    let t = wide(t);
+    OpenClipboard(hwnd)?;
+    let r = (|| {
+        EmptyClipboard()?;
+        let m = GlobalAlloc(GMEM_MOVEABLE, t.len() * 2)?;
+        let p = GlobalLock(m) as *mut u16;
+        if p.is_null() {
+            return Err(Error::from_win32());
+        }
+        std::ptr::copy_nonoverlapping(t.as_ptr(), p, t.len());
+        let _ = GlobalUnlock(m);
+        // From here on the memory belongs to Windows.
+        SetClipboardData(windows::Win32::System::Ole::CF_UNICODETEXT.0 as u32, HANDLE(m.0)).map(|_| ())
+    })();
+    let _ = CloseClipboard();
+    r
 }
 
 /// A file in the recycle bin, with its old place.
@@ -1489,14 +1623,14 @@ mod tests {
         })
     }
 
-    /// Which sound track does Windows play? Prints the tones of each file in OPENCLIP_TEST_FILES.
+    /// Which sound track does Windows play? Prints the tones of each file in REIKA_TEST_FILES.
     #[test]
     #[ignore]
     fn played_track() {
         unsafe {
             let _ = windows::Win32::System::Ole::OleInitialize(None);
             MFStartup(MF_VERSION, MFSTARTUP_LITE).unwrap();
-            for f in std::env::var("OPENCLIP_TEST_FILES").unwrap().split(';') {
+            for f in std::env::var("REIKA_TEST_FILES").unwrap().split(';') {
                 let mut p = Player::open(Path::new(f), HWND::default(), 0);
                 let t = std::time::Instant::now();
                 while t.elapsed().as_millis() < 1500 && HEARD.lock().unwrap().len() < 6 {
@@ -1521,7 +1655,7 @@ mod tests {
         unsafe {
             let _ = windows::Win32::System::Ole::OleInitialize(None);
             MFStartup(MF_VERSION, MFSTARTUP_LITE).unwrap();
-            for f in std::env::var("OPENCLIP_TEST_FILES").unwrap().split(';') {
+            for f in std::env::var("REIKA_TEST_FILES").unwrap().split(';') {
                 let t = std::time::Instant::now();
                 let which = tracks_to_play(Path::new(f), &|| true).unwrap();
                 println!("{f}: tracks {which:?} after {} ms", t.elapsed().as_millis());
@@ -1557,11 +1691,11 @@ mod tests {
                         let n = x.len().min(y.len());
                         Some((i, (dot(&x[..n], &y[..n]) / (dot(&x[..n], &x[..n]) * dot(&y[..n], &y[..n])).sqrt() * 100.0).round() / 100.0))
                     }).collect::<Vec<_>>();
-                    println!("   from {at}: {} blocks, Windows {:?} {:?}, OpenClip {:?} {:?}", h.len(), tones(&was), equal(&was), tones(&now), equal(&now));
+                    println!("   from {at}: {} blocks, Windows {:?} {:?}, Reika {:?} {:?}", h.len(), tones(&was), equal(&was), tones(&now), equal(&now));
                     all.push(tones(&now));
                 }
                 drop(p);
-                if std::env::var("OPENCLIP_TEST_TONES").is_ok() {
+                if std::env::var("REIKA_TEST_TONES").is_ok() {
                     let high = if f.contains("one") { 0.0 } else { 0.09 };
                     assert!(all.len() == 3 && all.iter().all(|t| (t[0] - 0.09).abs() < 0.02 && (t[2] - high).abs() < 0.02), "{all:?}");
                 }
@@ -1576,7 +1710,7 @@ mod tests {
         unsafe {
             let _ = windows::Win32::System::Ole::OleInitialize(None);
             MFStartup(MF_VERSION, MFSTARTUP_LITE).unwrap();
-            let dir = PathBuf::from(std::env::var("OPENCLIP_TEST_OUT").unwrap());
+            let dir = PathBuf::from(std::env::var("REIKA_TEST_OUT").unwrap());
             let clip = dir.join("three tones.mp4");
             // Else the new one gets another name.
             let _ = std::fs::remove_file(&clip);
@@ -1655,7 +1789,7 @@ mod tests {
         unsafe {
             let _ = windows::Win32::System::Ole::OleInitialize(None);
             MFStartup(MF_VERSION, MFSTARTUP_LITE).unwrap();
-            let dir = std::env::temp_dir().join(format!("openclip over {}", std::process::id()));
+            let dir = std::env::temp_dir().join(format!("reika over {}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             let clip = dir.join("clip.mp4");
             // Windows cannot decode this one, so the check of the picture says no.
@@ -1667,18 +1801,19 @@ mod tests {
         }
     }
 
-    /// The same with a real clip: OPENCLIP_TEST_FILE. The old clip goes to the recycle bin.
+    /// The same with a real clip: REIKA_TEST_FILE. The old clip goes to the recycle bin.
     #[test]
     #[ignore]
     fn overwrite_a_clip() {
         unsafe {
             let _ = windows::Win32::System::Ole::OleInitialize(None);
             MFStartup(MF_VERSION, MFSTARTUP_LITE).unwrap();
-            let dir = std::env::temp_dir().join(format!("openclip over {}", std::process::id()));
+            let dir = std::env::temp_dir().join(format!("reika over {}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             let clip = dir.join("clip 1.5.mp4");
-            std::fs::copy(std::env::var("OPENCLIP_TEST_FILE").unwrap(), &clip).unwrap();
+            std::fs::copy(std::env::var("REIKA_TEST_FILE").unwrap(), &clip).unwrap();
             crate::games::set(&clip, "PEAK").unwrap();
+            crate::games::set_kills(&clip, &[0.5, 1.5, 2.75, 3.5]).unwrap();
             // Another program reads the old clip, and Windows cannot rename it.
             let open = std::fs::File::open(&clip).unwrap();
             let held = std::os::windows::fs::OpenOptionsExt::share_mode(&mut std::fs::File::options(), 3).read(true).open(&clip).unwrap();
@@ -1698,12 +1833,14 @@ mod tests {
             let new = trim(&clip, 1.0, 3.0, &Sound::SAME, false).unwrap();
             thief.join().unwrap();
             assert!(new == dir.join("clip 1.5 cut 2.mp4") && std::fs::read(&other).unwrap() == b"other", "{new:?}");
+            assert_eq!(crate::games::kills(&new), [0.5, 1.75]);
             std::fs::remove_file(&new).unwrap();
             std::fs::remove_file(&other).unwrap();
             assert_eq!(trim(&clip, 1.0, 3.0, &Sound::SAME, true).unwrap(), clip);
             assert!((seconds(&clip).unwrap() - 2.0).abs() < 0.05);
             assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
             assert_eq!(crate::games::label(&clip).as_deref(), Some("PEAK"));
+            assert_eq!(crate::games::kills(&clip), [0.5, 1.75]);
             std::fs::remove_dir_all(&dir).unwrap();
         }
     }
@@ -1713,7 +1850,7 @@ mod tests {
     fn bin_and_back() {
         unsafe {
             let _ = windows::Win32::System::Ole::OleInitialize(None);
-            let dir = std::env::temp_dir().join(format!("openclip bin {}", std::process::id())).join("Game");
+            let dir = std::env::temp_dir().join(format!("reika bin {}", std::process::id())).join("Game");
             std::fs::create_dir_all(&dir).unwrap();
             let files = [dir.join("one.mp4"), dir.join("two.mp4")];
             for (i, f) in files.iter().enumerate() {
@@ -1750,7 +1887,7 @@ mod tests {
             let _ = std::fs::remove_dir(&dir);
             let _ = std::fs::remove_dir(dir.parent().unwrap());
             // Clips on a place without a recycle bin.
-            if let Ok(d) = std::env::var("OPENCLIP_TEST_NO_BIN") {
+            if let Ok(d) = std::env::var("REIKA_TEST_NO_BIN") {
                 let two = [PathBuf::from(&d).join("a.mp4"), PathBuf::from(&d).join("b.mp4")];
                 two.iter().for_each(|f| std::fs::write(f, "x").unwrap());
                 let (gone, stay) = recycle(&two, true);
@@ -1761,14 +1898,14 @@ mod tests {
         }
     }
 
-    /// Time of the thumbnails in OPENCLIP_TEST_CLIPS, one after the other and with three workers.
+    /// Time of the thumbnails in REIKA_TEST_CLIPS, one after the other and with three workers.
     #[test]
     #[ignore]
     fn thumb_time() {
         unsafe {
             let _ = windows::Win32::System::Ole::OleInitialize(None);
             MFStartup(MF_VERSION, MFSTARTUP_LITE).unwrap();
-            let v = scan(Path::new(&std::env::var("OPENCLIP_TEST_CLIPS").unwrap()));
+            let v = scan(Path::new(&std::env::var("REIKA_TEST_CLIPS").unwrap()));
             let mut ms: Vec<u128> = vec![];
             let mut size = (0, 0);
             for c in &v {
@@ -1803,7 +1940,7 @@ mod tests {
         unsafe {
             let _ = windows::Win32::System::Ole::OleInitialize(None);
             MFStartup(MF_VERSION, MFSTARTUP_LITE).unwrap();
-            let mut p = Player::open(Path::new(&std::env::var("OPENCLIP_TEST_FILE").unwrap()), HWND::default(), 0);
+            let mut p = Player::open(Path::new(&std::env::var("REIKA_TEST_FILE").unwrap()), HWND::default(), 0);
             p.gain(1.6);
             let t = std::time::Instant::now();
             let mut on = false;
@@ -1821,14 +1958,14 @@ mod tests {
     }
 
     /// After a jump the picture must be the one at that time, and never black in between.
-    /// Files: OPENCLIP_TEST_FILES, with `;` between them.
+    /// Files: REIKA_TEST_FILES, with `;` between them.
     #[test]
     #[ignore]
     fn seek_shows_the_right_picture() {
         unsafe {
             let _ = windows::Win32::System::Ole::OleInitialize(None);
             MFStartup(MF_VERSION, MFSTARTUP_LITE).unwrap();
-            for f in std::env::var("OPENCLIP_TEST_FILES").unwrap().split(';') {
+            for f in std::env::var("REIKA_TEST_FILES").unwrap().split(';') {
                 let path = Path::new(f);
                 let t0 = std::time::Instant::now();
                 let mut p = Player::open(path, HWND::default(), 0);
@@ -1878,15 +2015,15 @@ mod tests {
         }
     }
 
-    /// Cut each file in OPENCLIP_TEST_FILES to OPENCLIP_TEST_OUT, with and without another volume.
+    /// Cut each file in REIKA_TEST_FILES to REIKA_TEST_OUT, with and without another volume.
     #[test]
     #[ignore]
     fn cut_keeps_the_picture() {
         unsafe {
             let _ = windows::Win32::System::Ole::OleInitialize(None);
             MFStartup(MF_VERSION, MFSTARTUP_LITE).unwrap();
-            let out = PathBuf::from(std::env::var("OPENCLIP_TEST_OUT").unwrap());
-            for (n, f) in std::env::var("OPENCLIP_TEST_FILES").unwrap().split(';').enumerate() {
+            let out = PathBuf::from(std::env::var("REIKA_TEST_OUT").unwrap());
+            for (n, f) in std::env::var("REIKA_TEST_FILES").unwrap().split(';').enumerate() {
                 let path = Path::new(f);
                 // Windows does not know the length of a file in pieces. Such a test file has 6 s.
                 let len = seconds(path).ok().filter(|l| *l > 0.0).unwrap_or(6.0);
@@ -1917,14 +2054,14 @@ mod tests {
     }
 
     /// The pictures of the files carry their number as ten bars at the top. Prints which picture Windows shows when,
-    /// in each file of OPENCLIP_TEST_FILES and in cuts of it, as `name|start|time:number ...`.
+    /// in each file of REIKA_TEST_FILES and in cuts of it, as `name|start|time:number ...`.
     #[test]
     #[ignore]
     fn numbered_pictures() {
         unsafe {
             let _ = windows::Win32::System::Ole::OleInitialize(None);
             MFStartup(MF_VERSION, MFSTARTUP_LITE).unwrap();
-            let out = PathBuf::from(std::env::var("OPENCLIP_TEST_OUT").unwrap());
+            let out = PathBuf::from(std::env::var("REIKA_TEST_OUT").unwrap());
             let show = |p: &Path, name: &str, a: f64| {
                 let mut v = vec![];
                 let r = pictures(p, 0.0, 1e9, &mut |t, px| {
@@ -1933,7 +2070,7 @@ mod tests {
                 });
                 println!("\n{name}|{a}|{}{}", v.join(" "), r.map_or_else(|e| e.message(), |_| String::new()));
             };
-            for f in std::env::var("OPENCLIP_TEST_FILES").unwrap().split(';') {
+            for f in std::env::var("REIKA_TEST_FILES").unwrap().split(';') {
                 let (path, name) = (Path::new(f), Path::new(f).file_name().unwrap().to_string_lossy());
                 show(path, &name, -1.0);
                 for a in [0.0, 1.0, 3.35, 5.0167, 7.9] {
@@ -1956,7 +2093,7 @@ mod tests {
         unsafe {
             let _ = windows::Win32::System::Ole::OleInitialize(None);
             MFStartup(MF_VERSION, MFSTARTUP_LITE).unwrap();
-            let f = std::env::var("OPENCLIP_TEST_FILES").unwrap();
+            let f = std::env::var("REIKA_TEST_FILES").unwrap();
             let v: Vec<&str> = f.split(';').collect();
             let a: f64 = v[2].parse().unwrap();
             for t in [0.02, 0.7, 2.1, 3.1, 4.1, 5.1, 5.2, 6.1, 9.1] {
@@ -1975,7 +2112,7 @@ mod tests {
         unsafe {
             let _ = windows::Win32::System::Ole::OleInitialize(None);
             MFStartup(MF_VERSION, MFSTARTUP_LITE).unwrap();
-            for f in std::env::var("OPENCLIP_TEST_FILES").unwrap().split(';') {
+            for f in std::env::var("REIKA_TEST_FILES").unwrap().split(';') {
                 let t = wide(f);
                 let mut attr = None;
                 MFCreateAttributes(&mut attr, 1).unwrap();
@@ -2006,14 +2143,82 @@ mod tests {
         }
     }
 
-    /// Play a clip without sound output. Files: OPENCLIP_TEST_FILES, with `;` between them.
+    /// Two files from different folders, as Discord and the Explorer read them.
+    #[test]
+    fn several_files() {
+        unsafe {
+            let _ = windows::Win32::System::Ole::OleInitialize(None);
+            let dir = std::env::temp_dir().join(format!("reika-several-{}", std::process::id()));
+            std::fs::create_dir_all(dir.join("in")).unwrap();
+            let files = [dir.join("a.mp4"), dir.join("in").join("b.mp4")];
+            files.iter().for_each(|f| std::fs::write(f, "x").unwrap());
+            let mut ask = files.to_vec();
+            ask.push(dir.join("gone.mp4"));
+            let d = data_objects(&ask).unwrap();
+            let mut m = d.GetData(&FORMATETC { cfFormat: windows::Win32::System::Ole::CF_HDROP.0, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 }).unwrap();
+            let h = HDROP(m.u.hGlobal.0);
+            let got: Vec<PathBuf> = (0..DragQueryFileW(h, u32::MAX, None)).map(|i| {
+                let mut b = [0u16; 1024];
+                let n = DragQueryFileW(h, i, Some(&mut b));
+                String::from_utf16_lossy(&b[..n as usize]).into()
+            }).collect();
+            windows::Win32::System::Ole::ReleaseStgMedium(&mut m);
+            assert_eq!(got.iter().map(|p| p.canonicalize().unwrap()).collect::<Vec<_>>(), files.map(|p| p.canonicalize().unwrap()));
+            assert!(data_objects(&[dir.join("gone.mp4")]).is_err());
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// What the player costs, and how even its pictures come. Files: REIKA_TEST_FILES, with `;` between them.
+    #[test]
+    #[ignore]
+    fn play_cost() {
+        use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+        unsafe {
+            let _ = windows::Win32::System::Ole::OleInitialize(None);
+            MFStartup(MF_VERSION, MFSTARTUP_LITE).unwrap();
+            let cpu = || {
+                let mut t = [windows::Win32::Foundation::FILETIME::default(); 4];
+                let [a, b, c, d] = &mut t;
+                GetProcessTimes(GetCurrentProcess(), a, b, c, d).unwrap();
+                [c, d].iter().map(|f| ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) as f64 / 1e4).sum::<f64>()
+            };
+            for f in std::env::var("REIKA_TEST_FILES").unwrap().split(';') {
+                let mut p = Player::open(Path::new(f), HWND::default(), 0);
+                let t = std::time::Instant::now();
+                while (!p.ready() || !p.update()) && t.elapsed().as_secs() < 10 {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                let first = t.elapsed().as_millis();
+                p.play(true);
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                let (t, c0) = (std::time::Instant::now(), cpu());
+                let (mut took, mut gaps, mut last) = (vec![], vec![], std::time::Instant::now());
+                while t.elapsed().as_millis() < 6000 && p.playing() {
+                    let a = std::time::Instant::now();
+                    if p.update() {
+                        took.push(a.elapsed().as_secs_f64() * 1e3);
+                        gaps.push(last.elapsed().as_secs_f64() * 1e3);
+                        last = std::time::Instant::now();
+                    }
+                    // The window draws up to 120 times per second.
+                    let _ = windows::Win32::Graphics::Dwm::DwmFlush();
+                }
+                let s = t.elapsed().as_secs_f64();
+                let of = |v: &mut Vec<f64>, q: f64| { v.sort_by(f64::total_cmp); v[((v.len() - 1) as f64 * q) as usize] };
+                println!("first picture {first} ms, {:.0} pictures/s, one takes {:.1} ms (95 %: {:.1}, most {:.1}), gaps {:.1} ms (95 %: {:.1}, most {:.1}), cpu {:.0} % of one core, clip went {:.2} s in {s:.2} s", took.len() as f64 / s, of(&mut took, 0.5), of(&mut took, 0.95), of(&mut took, 1.0), of(&mut gaps, 0.5), of(&mut gaps, 0.95), of(&mut gaps, 1.0), (cpu() - c0) / s / 10.0, p.pos());
+            }
+        }
+    }
+
+    /// Play a clip without sound output. Files: REIKA_TEST_FILES, with `;` between them.
     #[test]
     #[ignore]
     fn play() {
         unsafe {
             let _ = windows::Win32::System::Ole::OleInitialize(None);
             MFStartup(MF_VERSION, MFSTARTUP_LITE).unwrap();
-            for f in std::env::var("OPENCLIP_TEST_FILES").unwrap().split(';') {
+            for f in std::env::var("REIKA_TEST_FILES").unwrap().split(';') {
                 for ticks in [false, true] {
                     let p = Player::open(Path::new(f), HWND::default(), 0);
                     let t = std::time::Instant::now();

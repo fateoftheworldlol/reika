@@ -1,6 +1,6 @@
 //! Games: which game runs now, and which game a clip shows.
 //!
-//! The recorder writes the game next to the data of the clip, in the NTFS stream `openclip.game`.
+//! The recorder writes the game next to the data of the clip, in the NTFS stream `reika.game`.
 //! It stays with the file when the file gets a new name or a new folder.
 //! Clips of other programs have no such stream. There the folder or the file name gives the game.
 
@@ -160,12 +160,12 @@ unsafe fn title_of(h: HWND) -> String {
     String::from_utf16_lossy(&b[..n.max(0) as usize])
 }
 
-/// Does this process run, and is it OpenClip?
+/// Does this process run, and is it Reika?
 pub fn runs(pid: u32) -> bool {
-    unsafe { exe_of(pid) }.map_or(false, |e| e.to_lowercase().contains("openclip"))
+    unsafe { exe_of(pid) }.map_or(false, |e| e.to_lowercase().contains("reika"))
 }
 
-unsafe fn exe_of(pid: u32) -> Option<String> {
+pub unsafe fn exe_of(pid: u32) -> Option<String> {
     let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
     let mut b = [0u16; 1024];
     let mut n = b.len() as u32;
@@ -197,9 +197,9 @@ const NEVER: &[&str] = &[
     "unity", "unity hub", "unrealeditor", "ue4editor", "godot", "blender", "krita", "aseprite", "photoshop", "code", "devenv", "resolve", "capcut", "explorer", "wallpaper32", "wallpaper64",
 ];
 
-/// Parts of a game that are not the game, and OpenClip itself: its file can have the name "openclip (2).exe".
+/// Parts of a game that are not the game, and Reika itself: its file can have the name "reika (2).exe".
 fn is_helper(stem: &str) -> bool {
-    ["openclip", "unitycrashhandler", "crashreport", "crashhandler", "easyanticheat", "beservice", "vc_redist", "vcredist", "unins"].iter().any(|w| stem.starts_with(w))
+    ["reika", OLD, "unitycrashhandler", "crashreport", "crashhandler", "easyanticheat", "beservice", "vc_redist", "vcredist", "unins"].iter().any(|w| stem.starts_with(w))
 }
 
 /// Is this program a game? The first sure sign decides. A guess is never enough: then the clip stays "Desktop".
@@ -310,7 +310,7 @@ pub unsafe fn programs(own: &[(String, String)]) -> Vec<(String, String)> {
 
 /// A file with the program and the name of many games, from the public list of Discord. See `discord::save_known`.
 pub fn known_path() -> PathBuf {
-    crate::settings::Settings::path().with_file_name("openclip-games.txt")
+    crate::settings::Settings::path().with_file_name("reika-games.txt")
 }
 
 /// The name of the game that has this program. Only the end of the path is in the list.
@@ -502,25 +502,58 @@ unsafe fn version_name(exe: &str) -> Option<String> {
 
 // ---------------------------------------------------------------- the game of a clip
 
+/// The name of the program before it was Reika. Its clips keep their game and their kills.
+const OLD: &str = "openclip";
+
 fn stream(clip: &Path) -> PathBuf {
-    PathBuf::from(format!("{}:openclip.game", clip.display()))
+    PathBuf::from(format!("{}:reika.game", clip.display()))
+}
+
+/// A label of the clip, also from the old name.
+fn read(clip: &Path, what: &str) -> std::io::Result<String> {
+    let of = |name: &str| std::fs::read_to_string(format!("{}:{name}.{what}", clip.display()));
+    of("reika").or_else(|_| of(OLD))
+}
+
+/// Write a stream of the clip. The time of the file stays, so the order of the library stays.
+fn write(clip: &Path, stream: PathBuf, text: &str) -> std::io::Result<()> {
+    let time = std::fs::metadata(clip)?.modified()?;
+    std::fs::write(stream, text)?;
+    std::fs::OpenOptions::new().write(true).open(clip)?.set_modified(time)
+}
+
+fn kill_stream(clip: &Path) -> PathBuf {
+    PathBuf::from(format!("{}:reika.kills", clip.display()))
+}
+
+/// The kills of an automatic clip, in seconds from its start. Other clips have none.
+pub fn kills(clip: &Path) -> Vec<f64> {
+    let text = read(clip, "kills").unwrap_or_default();
+    text.split_whitespace().filter_map(|t| t.parse().ok()).filter(|t: &f64| t.is_finite() && *t >= 0.0).collect()
+}
+
+pub fn set_kills(clip: &Path, kills: &[f64]) -> std::io::Result<()> {
+    write(clip, kill_stream(clip), &kills.iter().map(|k| format!("{k:.2}")).collect::<Vec<_>>().join(" "))
+}
+
+/// The kills that are left after a cut from `a` to `b`, from the new start.
+pub fn kills_in(kills: &[f64], a: f64, b: f64) -> Vec<f64> {
+    kills.iter().filter(|k| (a..=b).contains(*k)).map(|k| k - a).collect()
 }
 
 /// The label of a clip as it is on the disk, for a copy of the clip.
 pub fn label(clip: &Path) -> Option<String> {
-    std::fs::read_to_string(stream(clip)).ok()
+    read(clip, "game").ok()
 }
 
-/// Write the game to the clip. The time of the file stays, so the order of the library stays.
+/// Write the game to the clip.
 pub fn set(clip: &Path, game: &str) -> std::io::Result<()> {
-    let time = std::fs::metadata(clip)?.modified()?;
-    std::fs::write(stream(clip), game)?;
-    std::fs::OpenOptions::new().write(true).open(clip)?.set_modified(time)
+    write(clip, stream(clip), game)
 }
 
 /// The game of a clip: our own label, then the folder, then the start of the file name.
 pub fn of(clip: &Path, root: &Path) -> Option<String> {
-    if let Ok(t) = std::fs::read_to_string(stream(clip)) {
+    if let Ok(t) = read(clip, "game") {
         return (!t.trim().is_empty()).then(|| t.trim().to_string());
     }
     // Medal, ShadowPlay and others make one folder for each game.
@@ -530,8 +563,8 @@ pub fn of(clip: &Path, root: &Path) -> Option<String> {
         return Some(name);
     }
     let stem = clip.file_stem()?.to_string_lossy().into_owned();
-    // "Rocket League 2026-01-02 03-04-05": the text before the time.
-    bare(&stem).filter(|b| !b.is_empty())
+    // "Rocket League 2026-01-02 03-04-05": the text before the time. Our own titles are there too.
+    bare(&stem).filter(|b| !b.is_empty() && !crate::settings::is_title(b))
 }
 
 /// Two spellings of one game have the same key: "Counter-Strike: Global Offensive" and "Counter-StrikeGlobal Offensive".
@@ -542,8 +575,8 @@ pub fn key(game: &str) -> String {
 
 /// Words that programs use for files and folders. They are not games.
 fn plain_word(n: &str) -> bool {
-    const W: [&str; 22] = [
-        "", "openclip", "clip2", "clip", "clips", "replay", "replays", "video", "videos", "capture", "captures", "recording", "recordings", "highlights", "exports", "edited", "medal", "medaltv", "obs",
+    const W: [&str; 23] = [
+        "", "reika", OLD, "clip2", "clip", "clips", "replay", "replays", "video", "videos", "capture", "captures", "recording", "recordings", "highlights", "exports", "edited", "medal", "medaltv", "obs",
         "screenrecording", "favorites", "bandicam",
     ];
     W.contains(&key(n).as_str())
@@ -576,6 +609,7 @@ mod tests {
     #[test]
     fn names() {
         for (stem, want) in [
+            ("Reika 2026-12-21 21-48-10", Some("")),
             ("OpenClip 2026-12-21 21-48-10", Some("")),
             ("Clip_26-09-19_23.45_2", Some("")),
             ("Clip_13.04.26_22.13", Some("")),
@@ -593,6 +627,40 @@ mod tests {
         let root = Path::new("C:\\none");
         assert_eq!(of(Path::new("C:\\none\\Rocket League\\Clip_26-05-19_21.39.mp4"), root).as_deref(), Some("Rocket League"));
         assert_eq!(of(Path::new("C:\\none\\Clips\\a.mp4"), root), None);
+        assert_eq!(of(Path::new("C:\\none\\3K 2026-12-28 20-13-57.mp4"), root), None);
+    }
+
+    /// Clips from the time before the new name still have their game and their kills. New labels win.
+    #[test]
+    fn old_labels() {
+        let clip = std::env::temp_dir().join(format!("reika-old-labels-{}.mp4", std::process::id()));
+        std::fs::write(&clip, "x").unwrap();
+        std::fs::write(format!("{}:openclip.game", clip.display()), "VALORANT").unwrap();
+        std::fs::write(format!("{}:openclip.kills", clip.display()), "3.20 10.30").unwrap();
+        assert_eq!((label(&clip).as_deref(), kills(&clip)), (Some("VALORANT"), vec![3.2, 10.3]));
+        assert_eq!(of(&clip, Path::new("C:\\none")).as_deref(), Some("VALORANT"));
+        set(&clip, "Other").unwrap();
+        set_kills(&clip, &[1.0]).unwrap();
+        assert_eq!((label(&clip).as_deref(), kills(&clip)), (Some("Other"), vec![1.0]));
+        std::fs::remove_file(&clip).unwrap();
+    }
+
+    /// The kills are next to the game in the clip, and a cut moves them or drops them.
+    #[test]
+    fn kills_of_a_clip() {
+        let clip = std::env::temp_dir().join(format!("reika-kills-{}.mp4", std::process::id()));
+        std::fs::write(&clip, "x").unwrap();
+        let time = std::fs::metadata(&clip).unwrap().modified().unwrap();
+        assert!(kills(&clip).is_empty());
+        set(&clip, "VALORANT").unwrap();
+        set_kills(&clip, &[3.0, 9.456, 21.5]).unwrap();
+        assert_eq!((kills(&clip), label(&clip).as_deref()), (vec![3.0, 9.46, 21.5], Some("VALORANT")));
+        assert_eq!(std::fs::metadata(&clip).unwrap().modified().unwrap(), time);
+        std::fs::write(kill_stream(&clip), "4 x -1 NaN 5.5").unwrap();
+        assert_eq!(kills(&clip), [4.0, 5.5]);
+        std::fs::remove_file(&clip).unwrap();
+        assert_eq!(kills_in(&[3.0, 9.5, 21.5], 5.0, 20.0), [4.5]);
+        assert!(kills_in(&[3.0], 5.0, 20.0).is_empty());
     }
 
     #[test]
@@ -620,7 +688,7 @@ mod tests {
 
     #[test]
     fn what_is_a_game() {
-        let dir = std::env::temp_dir().join("openclip judge");
+        let dir = std::env::temp_dir().join("reika judge");
         let _ = std::fs::remove_dir_all(&dir);
         let make = |f: &str| {
             let p = dir.join(f);
@@ -700,7 +768,7 @@ mod tests {
         for n in 0..part.len() {
             let _ = kind_in_part(&part[..n], 431960);
         }
-        let dir = std::env::temp_dir().join("openclip steam types");
+        let dir = std::env::temp_dir().join("reika steam types");
         std::fs::create_dir_all(&dir).unwrap();
         let mut old = vec![];
         for (id, kind) in [(730u32, "Game"), (431960, "Application")] {
@@ -718,8 +786,8 @@ mod tests {
 
     #[test]
     fn label_stays_with_the_file() {
-        let a = std::env::temp_dir().join("openclip label a.mp4");
-        let b = a.with_file_name("openclip label b.mp4");
+        let a = std::env::temp_dir().join("reika label a.mp4");
+        let b = a.with_file_name("reika label b.mp4");
         std::fs::write(&a, "x").unwrap();
         let old = std::time::SystemTime::now() - std::time::Duration::from_secs(5000);
         std::fs::OpenOptions::new().write(true).open(&a).unwrap().set_modified(old).unwrap();
@@ -730,11 +798,11 @@ mod tests {
         std::fs::remove_file(&b).unwrap();
     }
 
-    /// The names of real programs: OPENCLIP_TEST_FILES, with `;` between them.
+    /// The names of real programs: REIKA_TEST_FILES, with `;` between them.
     #[test]
     #[ignore]
     fn detect() {
-        for f in std::env::var("OPENCLIP_TEST_FILES").unwrap().split(';') {
+        for f in std::env::var("REIKA_TEST_FILES").unwrap().split(';') {
             let t = Instant::now();
             let v = unsafe { judge(f, "", false, &[], &known_path()) };
             println!("{f} -> {v:?} in {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);

@@ -1,6 +1,6 @@
 <h1 align="center">
   <img src="docs/readme/logo.webp" width="84" alt=""><br>
-  OpenClip
+  Reika
 </h1>
 
 <p align="center">
@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/m0r1s/openclip/releases/latest/download/openclip.exe"><b>Download for Windows</b></a> · <a href="https://github.com/m0r1s/openclip/releases">All versions</a> · <a href="https://discord.com/invite/2fraBuhe3m">Discord</a>
+  A fork of <a href="https://github.com/m0r1s/openclip">OpenClip</a> by m0r1s, with automatic clips for Valorant and a setup.
 </p>
 
 <p align="center">
@@ -26,16 +26,17 @@
   </picture>
 </p>
 
-The whole program is one file of 1.5 MB. There is no installer and no account, and no clip gets uploaded. The last few seconds of your screen sit in memory until you press the key, and none of it is written to the disk before that, unless you choose the disk in the settings.
+The whole program is one file of 1.5 MB, and the setup is the same file. There is no account, and no clip gets uploaded unless you click "Create Link". The last few seconds of your screen sit in memory until you press the key, and none of it is written to the disk before that, unless you choose the disk in the settings.
 
 ## Getting started
 
 > [!NOTE]
-> OpenClip is early. I have only tested it on one PC with an NVIDIA card. If you have AMD or Intel, I'd love to hear how it goes.
+> Reika is early, and automatic clips for Valorant even more. The numbers and the pictures below are from OpenClip.
 
-1. Download [openclip.exe](https://github.com/m0r1s/openclip/releases/latest/download/openclip.exe) and put it in a folder you can write to. It keeps its settings file next to itself.
-2. Start it. If Windows warns you, [this is why](#questions). An icon shows up next to the clock.
-3. Press <kbd>F8</kbd>. The clip lands in `OpenClip` in your Videos folder.
+1. Load `ReikaSetup.exe` from the [newest release](https://github.com/fateoftheworldlol/reika/releases/latest), start it and follow the steps. If Windows warns you, [this is why](#questions). It needs no administrator.
+2. Reika opens, and an icon shows up next to the clock.
+3. For automatic clips in Valorant, open the settings and choose the events under "Auto clip (Valorant)".
+4. Press <kbd>F8</kbd>. The clip lands in `Reika` in your Videos folder.
 
 You need 64-bit Windows 10 or 11 and a graphics card that can encode H.264.
 
@@ -53,7 +54,7 @@ Drag the two ends to the part you want and save it as a new clip, or overwrite t
 
 <img src="docs/readme/editor.webp" alt="The editor, with a Rocket League goal cut to four seconds">
 
-If your friend was too loud, turn them down afterwards. OpenClip can record the game, the voice chat and your microphone as separate tracks. The voice chat gets its own track only while "Sound device" is "Same as Windows".
+If your friend was too loud, turn them down afterwards. Reika can record the game, the voice chat and your microphone as separate tracks. The voice chat gets its own track only while "Sound device" is "Same as Windows".
 
 <p align="center"><img src="docs/readme/sounds.webp" width="348" alt="Sliders for game, voice and microphone"></p>
 
@@ -61,7 +62,7 @@ If your friend was too loud, turn them down afterwards. OpenClip can record the 
 
 ### Recording
 
-For more than a clip, press <kbd>Ctrl</kbd> + <kbd>F8</kbd> or click "Record", and do the same to stop. The replay goes on, so you can still save clips in the middle. The recording goes straight to the disk. If the PC crashes or loses power, OpenClip saves the recording at the next start. Only the last seconds can be missing.
+For more than a clip, press <kbd>Ctrl</kbd> + <kbd>F8</kbd> or click "Record", and do the same to stop. The replay goes on, so you can still save clips in the middle. The recording goes straight to the disk. If the PC crashes or loses power, Reika saves the recording at the next start. Only the last seconds can be missing.
 
 ### Player
 
@@ -73,7 +74,7 @@ You get a short sound and this popup when a clip is saved. You can turn both off
 
 <p align="center"><img src="docs/readme/popup.webp" width="312" alt="Popup: Clip saved"></p>
 
-While you play, OpenClip is only an icon in the tray. If the recording ever stops, it starts again by itself and tells you.
+While you play, Reika is only an icon in the tray. If the recording ever stops, it starts again by itself and tells you.
 
 <p align="center"><img src="docs/readme/tray.webp" width="304" alt="The tray menu"></p>
 
@@ -81,7 +82,7 @@ While you play, OpenClip is only an icon in the tray. If the recording ever stop
 
 You can set up to four keys, each with its own clip length. "Custom" takes any length from 5 seconds to 10 minutes: move the slider or type it, for example `45` or `1:30`. The middle button and the side buttons of a mouse work too.
 
-With more than one screen, click the one you want to record, or leave it on "Automatic". Then OpenClip records the screen with your game, also while you look at a chat on another one for a short time. Without a game it follows the window you work in.
+With more than one screen, click the one you want to record, or leave it on "Automatic". Then Reika records the screen with your game, also while you look at a chat on another one for a short time. Without a game it follows the window you work in.
 
 If your clips fill the disk, set a "Storage limit". After each new clip, the oldest ones go to the recycle bin until the rest fits. Favorites and everything from the last 24 hours always stay. Files in the recycle bin still need space until you empty it.
 
@@ -125,25 +126,25 @@ It gets there by leaving the picture on the graphics card until it is encoded, a
 
 Yes. "Unknown publisher" means I haven't paid for a certificate, and many small programs show the same message.
 
-Only continue if you downloaded the file from this repository or built it yourself. Then click "More info" and "Run anyway".
+Only continue if you got the file from somebody you trust or built it yourself. Then click "More info" and "Run anyway".
 </details>
 
 <details>
 <summary>Why does my antivirus ask about the microphone?</summary><br>
 
-OpenClip records the sound of your PC, and some antivirus programs report that as microphone use. The microphone itself is off until you turn it on in the settings.
+Reika records the sound of your PC, and some antivirus programs report that as microphone use. The microphone itself is off until you turn it on in the settings.
 </details>
 
 <details>
 <summary>What does it keep, and where?</summary><br>
 
-The last seconds of the recorded screen and the desktop sound, in memory. They are gone when you pause or quit. If you choose "On the disk" for the replay, the video goes to a temporary file that Windows deletes when OpenClip ends. A saved clip shows everything that was on the screen, including private messages.
+The last seconds of the recorded screen and the desktop sound, in memory. They are gone when you pause or quit. If you choose "On the disk" for the replay, the video goes to a temporary file that Windows deletes when Reika ends. A saved clip shows everything that was on the screen, including private messages.
 </details>
 
 <details>
 <summary>What is in the log?</summary><br>
 
-OpenClip writes what it does and what goes wrong to `openclip-log.txt`, next to the program. For example: a clip was saved, a sound device went away, the recorder stopped and why. At the top are the things that explain a fault: Windows version, processor, RAM, graphics card and driver, screens and settings.
+Reika writes what it does and what goes wrong to `reika-log.txt`, next to the program. For example: a clip was saved, a sound device went away, the recorder stopped and why. At the top are the things that explain a fault: Windows version, processor, RAM, graphics card and driver, screens and settings.
 
 The names of your games and sound devices are in it. The names of your clips, your folders and your Windows user name are not. The file stays on your PC and never gets larger than about 1 MB. You can turn it off in the settings with "Log", and "Open folder" next to it shows the file.
 </details>
@@ -151,35 +152,33 @@ The names of your games and sound devices are in it. The names of your clips, yo
 <details>
 <summary>What does the Discord status show?</summary><br>
 
-It is off until you turn it on in the settings. Then your Discord profile shows the game that you play, with "Clipping with OpenClip" below it. To find the picture of a game, OpenClip loads the public list of games from Discord, once for each new game. The name of your game is not sent with that question.
+It is off until you turn it on in the settings. Then your Discord profile shows the game that you play, with "Clipping with Reika" below it. To find the picture of a game, Reika loads the public list of games from Discord, once for each new game. The name of your game is not sent with that question.
 </details>
 
 <details>
-<summary>OpenClip does not find my game</summary><br>
+<summary>Reika does not find my game</summary><br>
 
 Start the game, open the settings and click "Add a missing game" in the box "Games". Choose the game there, or choose its file. You can change the name too. New clips then get this name.
 
-OpenClip knows the games of Steam, Epic and other stores, and a list of about 9000 game programs. The list comes from Discord, once per week together with the question for a new version. Your games are not sent. With "Look for updates" off, OpenClip does not load the list.
+Reika knows the games of Steam, Epic and other stores, and a list of about 9000 game programs. The list comes from Discord, once per week together with the question for a new version. Your games are not sent. With "Look for updates" off, Reika does not load the list.
 </details>
 
 <details>
 <summary>How do I get a new version?</summary><br>
 
-When there is one, OpenClip shows an "Update" button next to "Save clip". One click downloads it from this repository, replaces the program and starts it again. Your settings and clips stay, but the replay in memory starts from zero.
-
-To find out, it asks GitHub for the newest version when you open the window and once per day. It sends nothing about you or your PC. You can turn this off in the settings with "Look for updates".
+Start the newer `ReikaSetup.exe`. It finds the program, closes it for a moment and puts the new one in its place. Your settings and clips stay. Reika does not look for new versions by itself.
 </details>
 
 <details>
 <summary>Why is a clip up to 2 seconds longer than I set?</summary><br>
 
-A video can only start at a complete picture, and there is one every 2 seconds. OpenClip gives you a little more so you never get less. You can cut it to the exact length in the editor.
+A video can only start at a complete picture, and there is one every 2 seconds. Reika gives you a little more so you never get less. You can cut it to the exact length in the editor.
 </details>
 
 <details>
 <summary>How do I remove it?</summary><br>
 
-Turn off "Start with Windows" in the tray menu, click "Quit" and delete the folder. Your clips stay.
+Open "Installed apps" in the settings of Windows and uninstall Reika. Your clips stay. Your settings stay too, unless you turn on "Remove settings too".
 </details>
 
 ## Building it yourself
@@ -187,23 +186,14 @@ Turn off "Start with Windows" in the tray menu, click "Quit" and delete the fold
 You only need this if you want to change the code. Install [Rust](https://rustup.rs) with the MSVC tools, then:
 
 ```powershell
-git clone https://github.com/m0r1s/openclip.git
-cd openclip
-cargo build --release
+cargo build --release   # the program
+.\make-setup.ps1        # the setup, target\ReikaSetup.exe
 ```
 
-The program is `target\release\openclip.exe`.
-
-## Helping out
-
-What helps most right now is a [report from another PC](https://github.com/m0r1s/openclip/issues/new?template=pc-report.yml), also when everything works. For a fault, there is a [form too](https://github.com/m0r1s/openclip/issues/new?template=bug.yml).
-
-For questions and ideas, or if you don't have a GitHub account, come to the [Discord](https://discord.com/invite/2fraBuhe3m).
-
-If you want to change the code, run `cargo test --release` before you open a pull request. If a change makes OpenClip bigger or slower, it needs a good reason and a measurement.
+The program is `target\release\reika.exe`. With "setup" in its file name, the same file is the installer.
 
 ## License
 
-[MIT](LICENSE). The font is Funnel Display ([license](docs/funnel-display-license.txt)) and the icons are Tabler Icons ([license](docs/tabler-license.txt)).
+[MIT](LICENSE). Reika is made from [OpenClip](https://github.com/m0r1s/openclip) by m0r1s. The font is Funnel Display ([license](docs/funnel-display-license.txt)) and the icons are Tabler Icons ([license](docs/tabler-license.txt)).
 
-<sub>The clips in the pictures are my own recordings. The games belong to their owners, and OpenClip has no connection with them.</sub>
+<sub>The clips in the pictures are recordings of m0r1s. The games belong to their owners, and Reika has no connection with them.</sub>

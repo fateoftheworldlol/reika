@@ -74,7 +74,7 @@ impl Store {
         const DELETE_ON_CLOSE: u32 = 0x0400_0000;
         static NR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let nr = NR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("openclip-replay-{}-{nr}.tmp", std::process::id()));
+        let path = std::env::temp_dir().join(format!("reika-replay-{}-{nr}.tmp", std::process::id()));
         // No other program can open it.
         let file = File::options().read(true).write(true).create(true).truncate(true).share_mode(0).attributes(TEMPORARY).custom_flags(DELETE_ON_CLOSE).open(path)?;
         Ok(Arc::new(Store { file, used: Default::default() }))

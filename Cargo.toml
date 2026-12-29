@@ -1,6 +1,6 @@
 [package]
-name = "openclip"
-version = "0.3.0"
+name = "reika"
+version = "0.5.0"
 edition = "2021"
 license = "MIT"
 
@@ -12,7 +12,12 @@ windows-core = "0.58"
 version = "0.58"
 features = [
   "implement",
+  "Foundation",
   "Foundation_Numerics",
+  "Graphics_Capture",
+  "Graphics_DirectX_Direct3D11",
+  "Win32_System_WinRT_Direct3D11",
+  "Win32_System_WinRT_Graphics_Capture",
   "Win32_Graphics_Direct2D",
   "Win32_Graphics_Direct2D_Common",
   "Win32_Graphics_DirectWrite",
@@ -50,6 +55,7 @@ features = [
   "Win32_System_Diagnostics_Debug",
   "Win32_System_DataExchange",
   "Win32_System_Kernel",
+    "Win32_System_Memory",
   "Win32_System_Diagnostics_ToolHelp",
   "Win32_UI_WindowsAndMessaging",
   "Win32_UI_Accessibility",

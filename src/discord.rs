@@ -1,9 +1,9 @@
-//! The status in Discord: the picture of the game, with the logo of OpenClip in the corner.
+//! The status in Discord: the picture of the game, with the logo of Reika in the corner.
 //!
 //! Discord on this PC listens at a named pipe. The recorder keeps that connection open, because Discord
 //! removes the status when it closes. The address of the game picture comes from the public list of games
-//! that Discord has. That list is large, so a short helper process (`openclip.exe --cover`) reads it,
-//! one time for each new game, and keeps the address in `openclip-covers.txt`.
+//! that Discord has. That list is large, so a short helper process (`reika.exe --cover`) reads it,
+//! one time for each new game, and keeps the address in `reika-covers.txt`.
 
 use crate::app::{WINDOW_CLASS, WM_APP_COMMAND};
 use crate::settings::Settings;
@@ -14,7 +14,7 @@ use std::time::Duration;
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
 
-/// "Open Clip" at Discord. Its picture `openclip` is the logo.
+/// "Open Clip" at Discord, from the original project. Its picture `openclip` is the logo. Reika has no own entry there yet.
 const APP: &str = "1533544527766229113";
 const LOGO: &str = "openclip";
 
@@ -140,7 +140,7 @@ fn quote(t: &str) -> String {
 }
 
 fn activity(p: &Playing, title: bool) -> String {
-    let (game, logo) = (quote(&p.game), "OpenClip");
+    let (game, logo) = (quote(&p.game), "Reika");
     let pictures = if p.cover.is_empty() {
         format!("\"large_image\":\"{LOGO}\",\"large_text\":\"{logo}\"")
     } else {
@@ -148,9 +148,9 @@ fn activity(p: &Playing, title: bool) -> String {
     };
     // The last number tells which text is in the list of friends: 0 = the title, 2 = the first line.
     let words = if title {
-        format!("\"name\":{game},\"details\":\"Clipping with OpenClip\",\"status_display_type\":0")
+        format!("\"name\":{game},\"details\":\"Clipping with Reika\",\"status_display_type\":0")
     } else {
-        format!("\"details\":{game},\"state\":\"Clipping with OpenClip\"")
+        format!("\"details\":{game},\"state\":\"Clipping with Reika\"")
     };
     format!(
         "{{\"cmd\":\"SET_ACTIVITY\",\"nonce\":\"1\",\"args\":{{\"pid\":{},\"activity\":{{{words},\"timestamps\":{{\"start\":{}}},\"assets\":{{{pictures}}}}}}}}}",
@@ -162,7 +162,7 @@ fn activity(p: &Playing, title: bool) -> String {
 // ---------------------------------------------------------------- the pictures
 
 fn file() -> PathBuf {
-    Settings::path().with_file_name("openclip-covers.txt")
+    Settings::path().with_file_name("reika-covers.txt")
 }
 
 /// The picture of a game, when the file has it.
@@ -374,12 +374,12 @@ mod tests {
         assert_eq!(known_games(l.as_bytes()), "win64\\valorant.exe|VALORANT\r\ntwo\\game.exe|Two\r\n");
     }
 
-    /// The real list, from a file: OPENCLIP_TEST_LIST. The result goes to the place where OpenClip looks for it.
+    /// The real list, from a file: REIKA_TEST_LIST. The result goes to the place where Reika looks for it.
     #[test]
     #[ignore]
     fn real_known_games() {
         let t = std::time::Instant::now();
-        let text = known_games(&std::fs::read(std::env::var("OPENCLIP_TEST_LIST").unwrap()).unwrap());
+        let text = known_games(&std::fs::read(std::env::var("REIKA_TEST_LIST").unwrap()).unwrap());
         println!("{} programs, {} bytes, {} ms", text.lines().count(), text.len(), t.elapsed().as_millis());
         std::fs::write(crate::games::known_path(), text).unwrap();
     }
@@ -402,22 +402,22 @@ mod tests {
         let get = |k: &str| all.iter().find(|x| x.1 == k).map(|x| x.2.clone()).unwrap_or_default();
         assert_eq!((get("name").as_str(), get("large_image").as_str(), get("small_image").as_str()), ("Say \"Hi\"", "https://x/y.png", LOGO));
         assert_eq!(t.matches('{').count(), t.matches('}').count());
-        assert_eq!(get("details"), "Clipping with OpenClip");
+        assert_eq!(get("details"), "Clipping with Reika");
         // Discord sends back what it shows.
         assert!(has_title(r#"{"cmd":"SET_ACTIVITY","data":{"name":"Say \"Hi\"","type":0},"evt":null}"#, &p.game));
         assert!(!has_title(r#"{"cmd":"SET_ACTIVITY","data":{"name":"Open Clip","type":0},"evt":null}"#, &p.game));
         assert!(!has_title(r#"{"cmd":"SET_ACTIVITY","data":{"code":4000,"message":"name"},"evt":"ERROR"}"#, &p.game));
         let old = activity(&p, false);
-        assert!(old.contains(r#""details":"Say \"Hi\"","state":"Clipping with OpenClip""#) && !old.contains("\"name\""));
+        assert!(old.contains(r#""details":"Say \"Hi\"","state":"Clipping with Reika""#) && !old.contains("\"name\""));
         let none = activity(&Playing { cover: String::new(), ..p }, true);
         assert!(none.contains("\"large_image\":\"openclip\"") && !none.contains("small_image"));
     }
 
-    /// Needs the internet: the picture of each game in OPENCLIP_TEST_GAMES, with `;` between them.
+    /// Needs the internet: the picture of each game in REIKA_TEST_GAMES, with `;` between them.
     #[test]
     #[ignore]
     fn real_covers() {
-        for g in std::env::var("OPENCLIP_TEST_GAMES").unwrap().split(';') {
+        for g in std::env::var("REIKA_TEST_GAMES").unwrap().split(';') {
             println!("{g}: {:?}", find(g, ""));
         }
     }

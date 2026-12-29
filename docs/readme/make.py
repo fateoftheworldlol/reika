@@ -1,6 +1,6 @@
 """Make the pictures of the README from the real windows.
 1. Put sample clips in a folder, one folder for each game.
-2. OPENCLIP_SHOTS=<shots> OPENCLIP_TEST_CLIPS=<clips> cargo test showcase -- --ignored
+2. REIKA_SHOTS=<shots> REIKA_TEST_CLIPS=<clips> cargo test showcase -- --ignored
 3. python docs/readme/make.py <shots> [film]
 With "film" it makes only demo.avif and demo.webp. That needs ffmpeg and some minutes."""
 import subprocess, sys
