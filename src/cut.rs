@@ -904,6 +904,137 @@ pub fn cut(src: &Path, out: &Path, a: f64, b: f64, how: &Sound, player: &dyn Fn(
     Ok(test)
 }
 
+/// Several files as one, for `write`: each one starts where the one before it ends.
+struct Files {
+    list: Vec<(File, u64)>,
+    end: u64,
+    at: u64,
+}
+
+impl Files {
+    fn open(files: &[PathBuf]) -> io::Result<Files> {
+        let (mut list, mut end) = (vec![], 0);
+        for p in files {
+            let f = File::open(p)?;
+            let n = f.metadata()?.len();
+            list.push((f, end));
+            end += n;
+        }
+        Ok(Files { list, end, at: 0 })
+    }
+}
+
+impl Read for Files {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        let Some((f, start)) = self.list.iter_mut().rfind(|x| x.1 <= self.at).filter(|_| self.at < self.end) else { return Ok(0) };
+        f.seek(SeekFrom::Start(self.at - *start))?;
+        let n = f.read(b)?;
+        self.at += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for Files {
+    fn seek(&mut self, p: SeekFrom) -> io::Result<u64> {
+        let SeekFrom::Start(at) = p else { return Err(bad("only from the start")) };
+        self.at = at;
+        Ok(at)
+    }
+}
+
+/// The frames of sound that go behind `have` for a piece whose second 0 is at `place`. The frames follow each other
+/// without a gap, because players handle that best. So a piece can be off by half a frame (11 ms), and as each piece
+/// starts from its own place, this never adds up. `until` = the place of the next piece.
+fn sound_behind(have: &mut Vec<Sample>, new: impl Iterator<Item = (i64, Sample)>, until: i64) {
+    let mut now = have.last().map_or(0, |s| s.dts as i64 + s.len as i64);
+    let first = have.is_empty();
+    let mut start = true;
+    for (want, mut s) in new {
+        let half = s.len as i64 / 2;
+        if (start && !first && want < now - half) || now + half > until {
+            continue;
+        }
+        if start && !first && want > now + half {
+            // Nothing for a longer time: the last frame gets longer, and players are silent there.
+            let l = have.last_mut().unwrap();
+            l.len += (want - now) as u32;
+            now = want;
+        }
+        start = false;
+        s.dts = now as u64;
+        now += s.len as i64;
+        have.push(s);
+    }
+}
+
+/// Put cuts of the same clip behind each other, without a new encode. Returns the second at which each one starts.
+pub fn chain(files: &[PathBuf], out: &Path) -> io::Result<Vec<f64>> {
+    let mut src = Files::open(files)?;
+    let mut all = vec![];
+    for p in files {
+        all.push(index(&mut File::open(p)?)?);
+    }
+    let (ftyp, model) = all.first().cloned().ok_or(bad("no files"))?;
+    let alike = |t: &Track, m: &Track| (t.video, t.part, t.scale, t.size) == (m.video, m.part, m.scale, m.size) && t.stsd == m.stsd;
+    if all.iter().any(|(_, l)| l.len() != model.len() || !l.iter().zip(&model).all(|(t, m)| alike(t, m))) {
+        return Err(bad("the pieces are not alike"));
+    }
+    let video = model.iter().position(|t| t.video).ok_or(bad("no video"))?;
+    // The picture decides where each piece starts.
+    let (mut starts, mut end) = (vec![], 0u64);
+    for (_, l) in &all {
+        starts.push(end);
+        end += l[video].samples.iter().map(|s| s.len as u64).sum::<u64>();
+    }
+    let sec = |t: u64| t as f64 / model[video].scale as f64;
+    let mut tracks = vec![];
+    for (i, m) in model.iter().enumerate() {
+        let mut t = Track { samples: vec![], own: vec![], ..m.clone() };
+        // The headers of the picture: a cut can have pictures with other ones, and the next piece needs its own again.
+        let old = if m.video && m.stsd.get(20..24) == Some(b"avc1") { sets(&m.stsd).unwrap_or_default() } else { vec![] };
+        for (k, (_, l)) in all.iter().enumerate() {
+            let place = |s: &Sample| Sample { at: s.at + src.list[k].1, ..*s };
+            if m.video {
+                let first = t.samples.len();
+                t.samples.extend(l[i].samples.iter().map(|s| Sample { dts: s.dts + starts[k], ..place(s) }));
+                let s = &mut t.samples[first];
+                if k > 0 && !old.is_empty() {
+                    let mut d = vec![0; s.size as usize];
+                    src.seek(SeekFrom::Start(s.at))?;
+                    src.read_exact(&mut d)?;
+                    if !has_sets(&d) {
+                        s.sets = true;
+                        s.size += old.len() as u32;
+                    }
+                }
+            } else {
+                // Second 0 of the first piece keeps its place in the track.
+                let zero = m.zero - m.samples[0].dts as i64;
+                let at = |v: u64| (sec(v) * m.scale as f64).round() as i64 + zero;
+                let until = if k + 1 < all.len() { at(starts[k + 1]) } else { i64::MAX / 2 };
+                sound_behind(&mut t.samples, l[i].samples.iter().map(|s| (at(starts[k]) + s.dts as i64 - l[i].zero, place(s))), until);
+                t.zero = zero;
+            }
+        }
+        t.sets = old;
+        tracks.push(t);
+    }
+    write(&mut src, out, &ftyp, &tracks, 0.0, sec(end))?;
+    Ok(starts.into_iter().map(sec).collect())
+}
+
+/// Does the data of an H.264 picture bring its own parameter sets?
+fn has_sets(d: &[u8]) -> bool {
+    let mut k = 0usize;
+    while let Some(n) = d.get(k..k.saturating_add(5)).filter(|n| !matches!(n[4] & 0x1f, 1 | 5)) {
+        if n[4] & 0x1f == 7 {
+            return true;
+        }
+        k = k.saturating_add(4 + u32::from_be_bytes([n[0], n[1], n[2], n[3]]) as usize);
+    }
+    false
+}
+
 /// One file from the picture of `video` and the first sound track of `sound`.
 pub fn join(video: &Path, sound: Option<&Path>, out: &Path) -> io::Result<()> {
     let mut f = File::open(video)?;
@@ -1009,7 +1140,7 @@ struct Part {
 /// The time scale of the clip: fine enough for the edit lists.
 const MOVIE: u32 = 48000;
 
-fn write(f: &mut File, out: &Path, ftyp: &[u8], tracks: &[Track], a: f64, b: f64) -> io::Result<()> {
+fn write(f: &mut (impl Read + Seek), out: &Path, ftyp: &[u8], tracks: &[Track], a: f64, b: f64) -> io::Result<()> {
     // The tracks alternate in parts of about 0.5 s.
     let mut parts: Vec<Part> = vec![];
     let mut next = vec![0usize; tracks.len()];
@@ -1289,6 +1420,31 @@ pub mod tests {
         }).collect();
         mp4::write(out, &VideoInfo { width: v.size.0 >> 16, height: v.size.1 >> 16, fps, sps, pps, pps2: None }, &frames, &sound).unwrap();
         len
+    }
+
+    /// The sound of the pieces: no gap, no more than half a frame off, and it does not add up.
+    #[test]
+    fn sound_of_pieces() {
+        let frames = |from: i64, n: i64| (0..n).map(move |i| (from + i * 1024, Sample { at: 0, size: 1, dts: 0, len: 1024, shift: 0, key: true, sets: false }));
+        let mut v = vec![];
+        let mut worst = 0;
+        for k in 0..50i64 {
+            // Each piece has 1 s and begins with up to one frame of silence.
+            let (place, off) = (k * 48000, (k * 337) % 1024);
+            let first = v.len();
+            sound_behind(&mut v, frames(place + off, 47), place + 48000);
+            if k > 0 {
+                worst = worst.max((v[first].dts as i64 - (place + off)).abs().min(1024 - (v[first].dts as i64 - (place + off)).abs().min(1024)));
+            }
+        }
+        assert!(v.windows(2).all(|w| w[0].dts + w[0].len as u64 == w[1].dts));
+        assert!(worst <= 512 && (v.last().unwrap().dts as i64 - 50 * 48000).abs() < 2048, "{worst}, {}", v.last().unwrap().dts);
+        // A piece whose sound begins late.
+        let mut v = vec![];
+        sound_behind(&mut v, frames(0, 10), 10240);
+        sound_behind(&mut v, frames(10240 + 5000, 3), i64::MAX / 2);
+        assert_eq!((v[9].len, v[10].dts), (1024 + 5000, 15240));
+        assert!(has_sets(&[0, 0, 0, 1, 9, 0, 0, 0, 1, 7, 0, 0, 0, 1, 5]) && !has_sets(&[0, 0, 0, 1, 6, 0, 0, 0, 1, 5]) && !has_sets(&[]));
     }
 
     /// Windows must play a beep at the right time in a new clip, after a cut, and with new sound.

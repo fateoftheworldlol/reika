@@ -541,6 +541,16 @@ pub fn kills_in(kills: &[f64], a: f64, b: f64) -> Vec<f64> {
     kills.iter().filter(|k| (a..=b).contains(*k)).map(|k| k - a).collect()
 }
 
+/// The kills in a clip that is made from these pieces of the old one.
+pub fn kills_kept(kills: &[f64], keep: &[(f64, f64)]) -> Vec<f64> {
+    let mut at = 0.0;
+    keep.iter().flat_map(|(a, b)| {
+        let v: Vec<f64> = kills_in(kills, *a, *b).iter().map(|k| k + at).collect();
+        at += b - a;
+        v
+    }).collect()
+}
+
 /// The label of a clip as it is on the disk, for a copy of the clip.
 pub fn label(clip: &Path) -> Option<String> {
     read(clip, "game").ok()
@@ -661,6 +671,7 @@ mod tests {
         std::fs::remove_file(&clip).unwrap();
         assert_eq!(kills_in(&[3.0, 9.5, 21.5], 5.0, 20.0), [4.5]);
         assert!(kills_in(&[3.0], 5.0, 20.0).is_empty());
+        assert_eq!(kills_kept(&[1.0, 4.0, 7.0, 9.0], &[(0.0, 3.0), (6.0, 1e9)]), [1.0, 4.0, 6.0]);
     }
 
     #[test]

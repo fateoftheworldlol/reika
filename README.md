@@ -52,6 +52,8 @@ All your clips on one page, with search, favorites, sorting and a filter per gam
 
 Drag the two ends to the part you want and save it as a new clip, or overwrite the old one. The video is copied, not re-encoded, so a cut looks like the original. Only the first moment is encoded again, so nothing from before the start stays in the file. If that is not possible, the window tells you.
 
+A clip can also lose parts in the middle: "Split" (<kbd>S</kbd>) cuts it at the marker, and "Remove" (<kbd>Delete</kbd>) takes out the piece at the marker or puts it back. <kbd>Ctrl</kbd>+<kbd>Z</kbd> goes one step back. Playback jumps over the gaps, and "Save" makes one clip from the rest.
+
 <img src="docs/readme/editor.webp" alt="The editor, with a Rocket League goal cut to four seconds">
 
 If your friend was too loud, turn them down afterwards. Reika can record the game, the voice chat and your microphone as separate tracks. The voice chat gets its own track only while "Sound device" is "Same as Windows".

@@ -316,14 +316,36 @@ fn differ(a: &[u8], b: &[u8]) -> f64 {
     a.iter().zip(b).map(|(x, y)| (*x as f64 - *y as f64).abs()).sum::<f64>() / a.len() as f64
 }
 
-/// Write the part from `a` to `b` seconds, without a new encode of the picture: no quality loss.
+/// Make one clip from the pieces `keep`. Returns places to check: the picture at `t` in the new file is the one at
+/// `a + t` in the old one, for each `(a, t)`.
+pub unsafe fn make_pieces(path: &Path, out: &Path, keep: &[(f64, f64)], how: &Sound) -> Result<Vec<(f64, f64)>> {
+    if let [(a, b)] = keep {
+        return Ok(vec![(*a, make_cut(path, out, *a, *b, how)?)]);
+    }
+    let files: Vec<PathBuf> = keep.iter().map(|_| out.with_file_name(own_name("reika-part"))).collect();
+    let all = || -> Result<Vec<(f64, f64)>> {
+        let mut tests = vec![];
+        for (f, (a, b)) in files.iter().zip(keep) {
+            tests.push(make_cut(path, f, *a, *b, how)?);
+        }
+        let starts = crate::cut::chain(&files, out)?;
+        Ok((0..keep.len()).map(|i| (keep[i].0 - starts[i], starts[i] + tests[i])).collect())
+    };
+    let r = all();
+    for f in &files {
+        let _ = std::fs::remove_file(f);
+    }
+    r
+}
+
+/// Write the pieces `keep` (from, to in seconds) as one clip, without a new encode of the picture: no quality loss.
 /// `how` changes the sound. With `over` the new file takes the place of the old one,
 /// and the old one goes to the recycle bin.
-pub unsafe fn trim(path: &Path, a: f64, b: f64, how: &Sound, over: bool) -> Result<PathBuf> {
+pub unsafe fn trim(path: &Path, keep: &[(f64, f64)], how: &Sound, over: bool) -> Result<PathBuf> {
     let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     // A cut of "x cut 2" is "x cut 3".
     let base = stem.rfind(" cut").filter(|i| stem[i + 4..].trim().bytes().all(|b| b.is_ascii_digit())).map_or(&stem[..], |i| &stem[..i]);
-    let (label, kills) = (crate::games::label(path), crate::games::kills_in(&crate::games::kills(path), a, b));
+    let (label, kills) = (crate::games::label(path), crate::games::kills_kept(&crate::games::kills(path), keep));
     // An mkv file becomes an mp4 file.
     let mut out = path.with_extension("mp4");
     let mut i = 1;
@@ -333,9 +355,9 @@ pub unsafe fn trim(path: &Path, a: f64, b: f64, how: &Sound, over: bool) -> Resu
     }
     // Not a clip name: the library does not show it.
     let tmp = path.with_file_name(own_name("reika-part"));
-    let r = make_cut(path, &tmp, a, b, how).and_then(|test| {
+    let r = make_pieces(path, &tmp, keep, how).and_then(|tests| {
         // Never give the user a clip without a picture, and never replace a good clip by it.
-        if !same_picture(path, &tmp, a, test) {
+        if !tests.iter().all(|(a, t)| same_picture(path, &tmp, *a, *t)) {
             return Err(no_video());
         }
         let time = std::fs::metadata(path).and_then(|m| m.modified()).ok();
@@ -1794,7 +1816,7 @@ mod tests {
             let clip = dir.join("clip.mp4");
             // Windows cannot decode this one, so the check of the picture says no.
             std::fs::write(&clip, vec![5u8; 5000]).unwrap();
-            assert!(trim(&clip, 0.0, 1.0, &Sound::SAME, true).is_err());
+            assert!(trim(&clip, &[(0.0, 1.0)], &Sound::SAME, true).is_err());
             assert_eq!(std::fs::read(&clip).unwrap(), vec![5u8; 5000]);
             assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
             std::fs::remove_dir_all(&dir).unwrap();
@@ -1818,7 +1840,7 @@ mod tests {
             let open = std::fs::File::open(&clip).unwrap();
             let held = std::os::windows::fs::OpenOptionsExt::share_mode(&mut std::fs::File::options(), 3).read(true).open(&clip).unwrap();
             let before = std::fs::read(&clip).unwrap();
-            assert!(trim(&clip, 1.0, 3.0, &Sound::SAME, true).is_err());
+            assert!(trim(&clip, &[(1.0, 3.0)], &Sound::SAME, true).is_err());
             assert!(std::fs::read(&clip).unwrap() == before && std::fs::read_dir(&dir).unwrap().count() == 1);
             drop((open, held));
             // Another file takes the name of the new clip while the cut runs.
@@ -1830,13 +1852,13 @@ mod tests {
                 }
                 std::fs::write(&o, "other").unwrap();
             });
-            let new = trim(&clip, 1.0, 3.0, &Sound::SAME, false).unwrap();
+            let new = trim(&clip, &[(1.0, 3.0)], &Sound::SAME, false).unwrap();
             thief.join().unwrap();
             assert!(new == dir.join("clip 1.5 cut 2.mp4") && std::fs::read(&other).unwrap() == b"other", "{new:?}");
             assert_eq!(crate::games::kills(&new), [0.5, 1.75]);
             std::fs::remove_file(&new).unwrap();
             std::fs::remove_file(&other).unwrap();
-            assert_eq!(trim(&clip, 1.0, 3.0, &Sound::SAME, true).unwrap(), clip);
+            assert_eq!(trim(&clip, &[(1.0, 3.0)], &Sound::SAME, true).unwrap(), clip);
             assert!((seconds(&clip).unwrap() - 2.0).abs() < 0.05);
             assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
             assert_eq!(crate::games::label(&clip).as_deref(), Some("PEAK"));
@@ -2012,6 +2034,62 @@ mod tests {
                 let k = frames(path, 12, 160).map_or(0, |v| v.len());
                 println!("   {} levels in {a} ms, {k} pictures in {} ms", l.len(), t.elapsed().as_millis() - a);
             }
+        }
+    }
+
+    /// Three pieces of each file in REIKA_TEST_FILES become one clip in REIKA_TEST_OUT, with and without another volume.
+    /// The pictures on both sides of each seam, the length and the sound must be right.
+    #[test]
+    #[ignore]
+    fn pieces_become_one_clip() {
+        unsafe {
+            let _ = windows::Win32::System::Ole::OleInitialize(None);
+            MFStartup(MF_VERSION, MFSTARTUP_LITE).unwrap();
+            let out = PathBuf::from(std::env::var("REIKA_TEST_OUT").unwrap());
+            for (n, f) in std::env::var("REIKA_TEST_FILES").unwrap().split(';').enumerate() {
+                let path = Path::new(f);
+                let len = seconds(path).unwrap();
+                let keep = [(len * 0.05, len * 0.21), (len * 0.4, len * 0.55), (len * 0.7, len * 0.93)];
+                for gain in [1.0, 1.5] {
+                    let new = out.join(format!("pieces {n} gain {gain}.mp4"));
+                    let t = std::time::Instant::now();
+                    let tests = make_pieces(path, &new, &keep, &Sound { gain, ..Sound::SAME }).unwrap();
+                    let ms = t.elapsed().as_millis();
+                    assert!(tests.iter().all(|(a, t)| same_picture(path, &new, *a, *t)), "{tests:?}");
+                    let want = crate::pieces::length(&keep);
+                    let is = seconds(&new).unwrap();
+                    let mut at = 0.0;
+                    for (a, b) in keep {
+                        // Near the start, in the middle, and near the end of the piece.
+                        for x in [0.05, (b - a) / 2.0, b - a - 0.1] {
+                            assert!(same_picture(path, &new, a - at, at + x), "piece at {a:.2}, {x:.2} s after its start");
+                        }
+                        at += b - a;
+                    }
+                    // The sound of each piece against the old one: how much it is shifted, in samples.
+                    // Each piece starts with a whole picture, and the sound must fit to that one.
+                    let mut shift = vec![];
+                    if gain == 1.0 {
+                        for ((a, b), (from, _)) in keep.into_iter().zip(&tests) {
+                            let at = a - from;
+                            let x = pcm(path, a + 0.2, b.min(a + 1.2)).unwrap();
+                            let y = pcm(&new, at + 0.15, at + 1.3).unwrap();
+                            let left = |v: &[f32]| v.iter().step_by(2).copied().collect::<Vec<f32>>();
+                            let (x, y) = (left(&x), left(&y));
+                            let m = x.len().min(y.len().saturating_sub(4800));
+                            let best = (0..4800usize).step_by(4).min_by(|p, q| {
+                                let d = |o: usize| (0..m).step_by(7).map(|i| (x[i] - y[i + o]).powi(2)).sum::<f32>();
+                                d(*p).total_cmp(&d(*q))
+                            }).unwrap();
+                            shift.push(best as i64 - 2400);
+                        }
+                    }
+                    println!("{} gain {gain}: {ms} ms, length {is:.3} want {want:.3}, sound shifted by {shift:?} samples", path.file_name().unwrap().to_string_lossy());
+                    assert!((is - want).abs() < 0.1);
+                    assert!(shift.iter().all(|s| s.abs() < 1000), "{shift:?}");
+                }
+            }
+            assert!(!std::fs::read_dir(&out).unwrap().flatten().any(|e| e.path().extension().map_or(false, |x| x != "mp4")), "a file is left");
         }
     }
 

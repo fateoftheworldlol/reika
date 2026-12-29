@@ -7,6 +7,7 @@
 //! clicked (`hits`). The mouse and the keyboard use that list. There are no child
 //! windows, except one text field while the user types.
 
+use crate::pieces::{self, Pieces};
 use crate::dust::{Dust, Piece};
 use crate::snow::Snow;
 use crate::cut::Sound;
@@ -262,6 +263,10 @@ enum Act {
     Seek,
     TrimA,
     TrimB,
+    /// Split the clip at the marker.
+    Split,
+    /// Take the piece at the marker out, or put it back.
+    Piece,
     SaveMenu,
     /// Save the changes of the editor. True = in place of the old clip.
     SaveCut(bool),
@@ -435,9 +440,9 @@ enum Job {
     /// Sound line and pictures for the timeline. The number tells if somebody still wants them.
     Strip(PathBuf, u64),
     /// Clip, start, end, loudness, and true to replace the clip.
-    Cut(PathBuf, f64, f64, Sound, bool),
+    Cut(PathBuf, Vec<(f64, f64)>, Sound, bool),
     /// For Discord: clip, start, end, sound, limit in MB.
-    Share(PathBuf, f64, f64, Sound, u32),
+    Share(PathBuf, Vec<(f64, f64)>, Sound, u32),
 }
 
 enum Done {
@@ -660,6 +665,9 @@ struct Ui {
     wave_was: Vec<f32>,
     wave_nr: u32,
     cut: (f64, f64),
+    /// The pieces between the two ends, and how they were before each step, for Ctrl+Z.
+    pieces: Pieces,
+    pieces_was: Vec<Pieces>,
     /// Loudness of the new clip. 1.0 = no change.
     gain: f32,
     /// Game, voice and microphone: the level, and false when it is off.
@@ -907,24 +915,35 @@ fn worker(jobs: Receiver<Job>, done: Sender<Done>, hwnd: isize, wanted: Arc<Atom
                     }
                     continue;
                 }
-                Job::Share(p, a, b, how, mb) => {
+                Job::Share(p, keep, how, mb) => {
                     let last = std::cell::Cell::new(0.0f32);
-                    let new = crate::share::small(&p, a, b, &how, mb, &|x| {
+                    let step = |x: f32| {
                         if (x - last.get()).abs() > 0.02 {
                             last.set(x);
                             tell(Done::Step(x));
                         }
-                    });
+                    };
+                    let new = if let [(a, b)] = keep[..] {
+                        crate::share::small(&p, a, b, &how, mb, &step)
+                    } else {
+                        // The pieces become one clip first. It has the name of the old one, because Discord shows it.
+                        let dir = std::env::temp_dir().join(media::own_name("dir"));
+                        let one = dir.join(p.with_extension("mp4").file_name().unwrap_or_default());
+                        let r = std::fs::create_dir_all(&dir).map_err(|e| e.into()).and_then(|_| media::make_pieces(&p, &one, &keep, &how)).and_then(|_| crate::share::small(&one, 0.0, 1e9, &Sound::SAME, mb, &step));
+                        let _ = std::fs::remove_file(&one);
+                        let _ = std::fs::remove_dir(&dir);
+                        r
+                    };
                     match &new {
-                        Ok(_) => crate::log::note(format!("Copy for Discord made: {:.1} s, up to {mb} MB", b - a)),
+                        Ok(_) => crate::log::note(format!("Copy for Discord made: {:.1} s, up to {mb} MB", pieces::length(&keep))),
                         Err(e) => crate::log::fault(format!("No copy for Discord: {e}")),
                     }
                     Done::Shared(p, new.ok())
                 }
-                Job::Cut(p, a, b, how, over) => {
-                    let new = media::trim(&p, a, b, &how, over);
+                Job::Cut(p, keep, how, over) => {
+                    let new = media::trim(&p, &keep, &how, over);
                     match &new {
-                        Ok(_) => crate::log::note(format!("Cut saved: {:.1} s, {}", b - a, if over { "over the old clip" } else { "as a new clip" })),
+                        Ok(_) => crate::log::note(format!("Cut saved: {:.1} s in {} pieces, {}", pieces::length(&keep), keep.len(), if over { "over the old clip" } else { "as a new clip" })),
                         Err(e) => crate::log::fault(format!("Cut not saved: {e}")),
                     }
                     Done::Cut(p, new.ok(), over)
@@ -1100,6 +1119,8 @@ impl Ui {
             player: None,
             strip: vec![],
             cut: (0.0, 0.0),
+            pieces: Pieces::new(),
+            pieces_was: vec![],
             drag_pos: None,
             full: None,
             moved: Instant::now(),
@@ -1850,10 +1871,12 @@ impl Ui {
     /// The cut is on the disk. Call this while the timeline still shows the old clip.
     unsafe fn cut_off(&mut self) {
         let (t, len) = (self.wave_box, self.length());
-        if self.mo.still || self.full.is_some() || !self.is_cut() || len <= 0.0 || t.w <= 0.0 {
+        let kept = self.kept();
+        // Several pieces that move together have no picture for it.
+        if self.mo.still || self.full.is_some() || !self.is_cut() || kept.len() != 1 || len <= 0.0 || t.w <= 0.0 {
             return;
         }
-        let (a, b) = ((self.cut.0 / len) as f32, ((self.cut.1 / len) as f32).min(1.0));
+        let (a, b) = ((kept[0].0 / len) as f32, ((kept[0].1 / len) as f32).min(1.0));
         let (g, k, n) = (&*(&self.g as *const Gfx), self.scale, STRIP as f32);
         let Some((px, w, h)) = g.picture(t.w, t.h, k, |c| {
             for (i, (old, new, _)) in self.strip.iter().enumerate() {
@@ -2577,7 +2600,34 @@ impl Ui {
 
     fn is_cut(&self) -> bool {
         let l = self.length();
-        l > 0.0 && self.cut.1 > 0.0 && (self.cut.0 > 0.05 || self.cut.1 < l - 0.05)
+        let k = self.kept();
+        l > 0.0 && self.cut.1 > 0.0 && !(k.len() == 1 && k[0].0 <= 0.05 && k[0].1 >= l - 0.05)
+    }
+
+    /// The pieces of the open clip that stay, from the start to the end of the cut.
+    fn kept(&self) -> Vec<(f64, f64)> {
+        self.pieces.kept(self.cut.0, self.cut.1)
+    }
+
+    /// The same for the new file: an end that nobody moved goes to the last picture.
+    fn to_save(&self) -> Vec<(f64, f64)> {
+        let (mut k, l) = (self.kept(), self.length());
+        if let Some(a) = k.first_mut().filter(|a| a.0 < 0.05) {
+            a.0 = 0.0;
+        }
+        if let Some(b) = k.last_mut().filter(|b| b.1 >= l - 0.05) {
+            b.1 = 1e9;
+        }
+        k
+    }
+
+    /// Change the pieces with `f`. It returns why that does not work.
+    fn change_pieces(&mut self, f: impl FnOnce(&mut Pieces) -> Option<&'static str>) {
+        let was = self.pieces.clone();
+        match f(&mut self.pieces) {
+            Some(why) => self.say(why),
+            None => self.pieces_was.push(was),
+        }
     }
 
     /// The changes to the sound of the open clip.
@@ -2875,6 +2925,7 @@ impl Ui {
             c.line(&pts, wa((0.7 + 0.3 * l) * calm), 1.3 + 0.7 * l);
         }
         let end = if self.cut.1 > 0.0 { self.cut.1 } else { len };
+        let kept = self.pieces.kept(self.cut.0, end);
         // The marks follow the mouse at once, and glide at all other times.
         let ms = if self.down.is_some() { 0.0 } else { 34.0 };
         if self.dust.as_ref().map_or(false, |a| a.clips.is_empty()) {
@@ -2887,7 +2938,7 @@ impl Ui {
         let xa = t.x + t.w * self.share("cuta", pa, ms);
         let xb = t.x + t.w * self.share("cutb", pb, ms);
         // A line in the pictures for each kill, and its sign above them. Outside of the cut both are dark.
-        let kills: Vec<(f32, f32)> = self.kills.iter().filter(|k| **k <= len).map(|k| (t.x + t.w * (k / len) as f32, if *k < self.cut.0 || *k > end { 0.35 } else { 1.0 } * calm)).collect();
+        let kills: Vec<(f32, f32)> = self.kills.iter().filter(|k| **k <= len).map(|k| (t.x + t.w * (k / len) as f32, if kept.iter().any(|p| *k >= p.0 && *k <= p.1) { 1.0 } else { 0.35 } * calm)).collect();
         for (x, a) in &kills {
             c.fill(r(x - 2.0, t.y, 4.0, t.h), 0.0, C(0, 0.4 * a));
             c.fill(r(x - 1.0, t.y, 2.0, t.h), 0.0, C(TEAL.0, 0.9 * a));
@@ -2899,6 +2950,38 @@ impl Ui {
         let (ha, hb) = (r(xa - 12.0, t.y - 3.0, 12.0, t.h + 6.0), r(xb, t.y - 3.0, 12.0, t.h + 6.0));
         c.fill(r(xa - 4.0, t.y - 3.0, xb - xa + 8.0, 2.0), 0.0, WHITE);
         c.fill(r(xa - 4.0, t.bottom() + 1.0, xb - xa + 8.0, 2.0), 0.0, WHITE);
+        // The pieces: a gap between two of them, and those that go away are dark and have no frame.
+        let (pos, glide) = self.position();
+        if self.pieces.is_split() && self.snip.is_none() {
+            let list = self.pieces.list(len);
+            let here = self.pieces.at(pos);
+            for (i, (a, b, stays)) in list.iter().enumerate() {
+                let (x0, x1) = ((t.x + t.w * (a / len) as f32).max(xa), (t.x + t.w * (b / len) as f32).min(xb));
+                if x1 <= x0 {
+                    continue;
+                }
+                let q = r(x0, t.y, x1 - x0, t.h);
+                let k = self.mo.on(("piece", i), !stays, 34.0);
+                if k > 0.0 {
+                    c.fill(q, 0.0, C(0x090909, 0.82 * k));
+                    c.fill(r(q.x, t.y - 3.0, q.w, 2.0), 0.0, C(WELL.0, k));
+                    c.fill(r(q.x, t.bottom() + 1.0, q.w, 2.0), 0.0, C(WELL.0, k));
+                    if q.w > 30.0 {
+                        c.icon(icons::X, r(q.x, q.y, q.w, q.h), 16.0, wa(0.45 * k));
+                    }
+                }
+                // The one that "Remove" takes.
+                if i == here && !playing {
+                    c.ring(q.grow(-2.5), 3.0, wa(0.75), 1.5);
+                }
+            }
+            for (a, ..) in list.iter().skip(1) {
+                let x = t.x + t.w * (a / len) as f32;
+                if x > xa && x < xb {
+                    c.fill(r(x - 1.5, t.y - 3.0, 3.0, t.h + 6.0), 0.0, WELL);
+                }
+            }
+        }
         for (q, a) in [(ha, Act::TrimA), (hb, Act::TrimB)] {
             let k = self.lit(q.grow(3.0), &a).min(1.0);
             c.fill(q, 4.0, WHITE);
@@ -2912,8 +2995,7 @@ impl Ui {
             c.ring(q.grow(-0.5), 8.5, C(TEAL.0, 0.55 * a), 1.0);
             c.icon(icons::SKULL, q, 12.0, C(TEAL.0, *a));
         }
-        let (pos, ms) = self.position();
-        let at = t.w * self.share("mark", (pos / len) as f32, ms);
+        let at = t.w * self.share("mark", (pos / len) as f32, glide);
         let px = (t.x + at).clamp(t.x + 1.0, t.right() - 1.0);
         c.fill(r(px - 2.0, t.y - 5.0, 4.0, t.h + 10.0), 2.0, C(0, 0.55));
         c.fill(r(px - 1.0, t.y - 5.0, 2.0, t.h + 10.0), 1.0, WHITE);
@@ -2953,10 +3035,11 @@ impl Ui {
             c.group(gk, 0.0, 0.9 + 0.1 * gk, b, || self.button(c, b, None, &s, Act::GainReset, false));
             self.ghost = was;
         }
+        let tools = b.right() + 4.0 + if on { 66.0 } else { 0.0 };
 
         // "Save" comes in when there is something to save, and the icons make room.
         let cut = self.is_changed();
-        let s = if self.saving { "Saving".to_string() } else if self.is_cut() { format!("Save {}", clock((end - self.cut.0).max(0.0))) } else { "Save".to_string() };
+        let s = if self.saving { "Saving".to_string() } else if self.is_cut() { format!("Save {}", clock(pieces::length(&kept))) } else { "Save".to_string() };
         let w = c.g.text_width(&s, 13.0, true) + 52.0;
         let k = self.mo.on("cut", cut, 42.0);
         let right = p.right() - pad;
@@ -2970,6 +3053,27 @@ impl Ui {
             self.icon_button(c, r(x, y, 34.0, 34.0), ic, a);
         }
         self.ghost = false;
+        // Split, and the piece at the marker. With little room they are only icons. The room counts as if "Save" was there,
+        // so they do not change when it comes in.
+        let gone = self.pieces.is_split() && !self.pieces.list(len)[self.pieces.at(pos)].2;
+        let (name, sign) = if gone { ("Put back", icons::PLUS) } else { ("Remove", icons::X) };
+        let wide = |t: &str| c.g.text_width(t, 13.0, true) + 48.0;
+        let room = right - (c.g.text_width("Save 00:00", 13.0, true) + 62.0) - 4.0 * 36.0 - 10.0 - tools;
+        let words = room >= wide("Split") + wide("Put back") + 6.0;
+        let split = r(tools, y, if words { wide("Split") } else { 34.0 }, 34.0);
+        let piece = r(split.right() + 6.0, y, if words { wide("Put back") } else { 34.0 }, 34.0);
+        if words {
+            self.button(c, split, Some(icons::SCISSORS), "Split", Act::Split, false);
+        } else {
+            self.icon_button(c, split, icons::SCISSORS, Act::Split);
+        }
+        let on = self.pieces.is_split();
+        let pk = self.mo.on("pieces", on, 34.0);
+        if pk > 0.0 {
+            let was = std::mem::replace(&mut self.ghost, !on);
+            c.group(pk, 0.0, 0.9 + 0.1 * pk, piece, || if words { self.button(c, piece, Some(sign), name, Act::Piece, false) } else { self.icon_button(c, piece, sign, Act::Piece) });
+            self.ghost = was;
+        }
         if k > 0.0 {
             let b = r(right - w, y, w, 34.0);
             self.save_at = b;
@@ -3786,12 +3890,17 @@ impl Ui {
 
     unsafe fn step(&mut self) {
         let mut busy = self.mo.busy;
-        let end = self.cut.1;
+        let kept = self.kept();
         if let Some(p) = &mut self.player {
             if p.moving() {
                 busy = true;
-                if p.playing() && end > 0.0 && p.pos() >= end - 0.02 {
-                    p.play(false);
+                if let (true, false, Some(last)) = (p.playing(), p.seeking(), kept.last()) {
+                    if p.pos() >= last.1 - 0.02 {
+                        p.play(false);
+                    } else if let Some(t) = pieces::skip(&kept, p.pos()) {
+                        self.jumped = Instant::now();
+                        p.seek(t);
+                    }
                 }
                 if p.update() {
                     if let Some(s) = &self.surf {
@@ -3882,6 +3991,7 @@ impl Ui {
         };
         self.open_nr += 1;
         self.cut = (0.0, 0.0);
+        (self.pieces, self.pieces_was) = (Pieces::new(), vec![]);
         self.gain = 1.0;
         self.parts = [(1.0, true); 3];
         self.drag_pos = None;
@@ -4212,10 +4322,10 @@ impl Ui {
                         }
                         None => {
                             // The changes stay, so the user can try again.
-                            let (cut, gain, parts) = (self.cut, self.gain, self.parts);
+                            let (cut, gain, parts, pieces, was) = (self.cut, self.gain, self.parts, self.pieces.clone(), self.pieces_was.clone());
                             if here && self.player.is_none() {
                                 self.show(View { page: Page::Editor, clip: Some(old) });
-                                (self.cut, self.gain, self.parts) = (cut, gain, parts);
+                                (self.cut, self.gain, self.parts, self.pieces, self.pieces_was) = (cut, gain, parts, pieces, was);
                                 self.set_gain(gain);
                                 self.tell_parts();
                             }
@@ -5081,12 +5191,14 @@ impl Ui {
             Act::Discord(p) => {
                 if self.sharing.is_none() {
                     let here = self.view.page == Page::Editor && self.view.clip.as_ref() == Some(&p);
-                    let (a, b) = if here && self.is_cut() { self.cut } else { (0.0, 1e9) };
-                    let b = if here && b >= self.length() - 0.05 { 1e9 } else { b };
+                    let keep = if here && self.is_cut() { self.to_save() } else { vec![(0.0, 1e9)] };
+                    if keep.is_empty() {
+                        return self.fail("Nothing is left of the clip");
+                    }
                     let how = if here { self.sound() } else { Sound::SAME };
                     // The clips of a new folder have no length yet. Then the worker finds out.
                     let len = if here { self.length() } else { self.clips.iter().find(|c| c.path == p).and_then(|c| c.len).unwrap_or(0.0) };
-                    if !crate::share::fits(b.min(len) - a, self.s.discord_mb) {
+                    if !crate::share::fits(keep.iter().map(|k| k.1.min(len) - k.0).sum(), self.s.discord_mb) {
                         return self.fail("Too long for Discord");
                     }
                     if !here {
@@ -5094,7 +5206,7 @@ impl Ui {
                     }
                     self.shared = None;
                     self.sharing = Some((p.clone(), 0.0));
-                    let _ = self.jobs.send(Job::Share(p, a, b, how, self.s.discord_mb));
+                    let _ = self.jobs.send(Job::Share(p, keep, how, self.s.discord_mb));
                 }
             }
             Act::DiscordMb(v) => n.discord_mb = v,
@@ -5114,7 +5226,8 @@ impl Ui {
             }
             Act::Show(p) => media::show_in_folder(&p),
             Act::Play => {
-                let cut = self.cut;
+                let kept = self.kept();
+                let cut = kept.first().zip(kept.last()).map_or(self.cut, |(a, b)| (a.0, b.1));
                 if let Some(p) = &self.player {
                     if p.playing() {
                         p.play(false);
@@ -5141,6 +5254,15 @@ impl Ui {
                 *p = if p.0 == 0.0 { (1.0, true) } else { (p.0, !p.1) };
                 self.tell_parts();
             }
+            Act::Split => {
+                let (t, len, cut) = (self.position().0, self.length(), self.cut);
+                self.change_pieces(|p| (t <= cut.0 || t >= cut.1 || !p.split(t, len)).then_some("Move the marker away from the ends first"));
+            }
+            Act::Piece if !self.pieces.is_split() => {}
+            Act::Piece => {
+                let (t, cut) = (self.position().0, self.cut);
+                self.change_pieces(|p| (!p.turn(t, cut.0, cut.1)).then_some("One piece must stay"));
+            }
             Act::SaveMenu => {
                 let b = self.save_at;
                 self.menu = Some((b.right() - 228.0, b.y - 84.0, Menu::Save));
@@ -5149,15 +5271,11 @@ impl Ui {
             Act::SaveCut(true) if !self.read_favs() => self.fail("Favorites cannot be read"),
             Act::SaveCut(over) => {
                 if let (true, false, Some(p)) = (self.is_changed(), self.saving, self.view.clip.clone()) {
+                    let keep = self.to_save();
+                    if keep.is_empty() {
+                        return self.fail("Nothing is left of the clip");
+                    }
                     self.saving = true;
-                    let (mut a, mut b) = self.cut;
-                    if !self.is_cut() || a < 0.05 {
-                        a = 0.0;
-                    }
-                    // To the last picture.
-                    if b >= self.length() - 0.05 {
-                        b = 1e9;
-                    }
                     if over {
                         // The player holds the file open. Its picture stays.
                         if let Some(q) = self.player.take() {
@@ -5168,7 +5286,7 @@ impl Ui {
                             }
                         }
                     }
-                    let _ = self.jobs.send(Job::Cut(p, a, b, self.sound(), over));
+                    let _ = self.jobs.send(Job::Cut(p, keep, self.sound(), over));
                 }
             }
             Act::Length(i, 0) => {
@@ -5504,6 +5622,10 @@ impl Ui {
             }
             VK_UP | VK_DOWN if editor && self.wave.len() > 1 => self.set_gain(self.gain + if k == VK_UP { 0.05 } else { -0.05 }),
             VK_S if editor && ctrl && self.is_changed() => self.act(Act::SaveMenu),
+            VK_S if editor && !ctrl => self.act(Act::Split),
+            // Only without pieces does "Delete" mean the whole clip.
+            VK_DELETE if editor && self.pieces.is_split() => self.act(Act::Piece),
+            VK_Z if editor && ctrl && !self.pieces_was.is_empty() => self.pieces = self.pieces_was.pop().unwrap(),
             VK_A if library && ctrl => self.act(Act::PickAll),
             VK_DELETE if library => self.act(Act::DeletePicked),
             VK_UP if viewer => self.act(Act::Prev),
@@ -6140,6 +6262,13 @@ pub fn shots(out: &Path, clips: &Path) {
         ui.cut = (l * 0.22, l * 0.71);
         ui.drag_pos = Some(l * 0.4);
         snap(&mut ui, "08-editor.png", w, h);
+        // Three pieces, and the middle one goes away.
+        ui.cut = (l * 0.1, l * 0.9);
+        assert!(ui.pieces.split(l * 0.35, l) && ui.pieces.split(l * 0.6, l) && ui.pieces.turn(l * 0.5, 0.0, l));
+        snap(&mut ui, "08-editor-pieces.png", w, h);
+        ui.drag_pos = Some(l * 0.7);
+        snap(&mut ui, "08-editor-pieces-small.png", MIN.0, MIN.1);
+        (ui.pieces, ui.cut, ui.drag_pos) = (Pieces::new(), (l * 0.22, l * 0.71), Some(l * 0.4));
         // The cut is saved: dust on the left and right, then the rest grows.
         (ui.mo.still, ui.mo.fixed, ui.scale) = (false, Some(0.0), K);
         ui.cut_off();
@@ -7918,6 +8047,69 @@ mod tests {
             println!("playback reached 0.3 s after {} ms", t.elapsed().as_millis());
             assert!(ui.player.as_ref().unwrap().pos() >= 0.3, "no playback");
             click(h, |a| *a == Act::Play);
+            // Split two times and take the middle out. Playback jumps over it, and the new clip does not have it.
+            {
+                let go = |k: f32| {
+                    let t = place(|a| *a == Act::Seek);
+                    let (x, y) = (t.x + t.w * k, t.bottom() - 1.0);
+                    mouse(h, WM_LBUTTONDOWN, x, y);
+                    mouse(h, WM_LBUTTONUP, x, y);
+                    let t = Instant::now();
+                    while (*UI).player.as_ref().unwrap().seeking() && t.elapsed().as_secs() < 10 {
+                        pump(20);
+                    }
+                    settle();
+                };
+                go(0.3);
+                key(0x53); // S
+                go(0.6);
+                click(h, |a| *a == Act::Split);
+                assert!(!ui.is_cut() && ui.pieces.list(len).len() == 3, "{:?}", ui.pieces);
+                settle();
+                go(0.45);
+                click(h, |a| *a == Act::Piece);
+                let k = ui.kept();
+                assert!(k.len() == 2 && ui.is_cut() && (k[0].1 - len * 0.3).abs() < 0.2 && (k[1].0 - len * 0.6).abs() < 0.2, "{k:?}");
+                settle();
+                // "Delete" puts it back and takes it out again. The clip itself stays.
+                key(VK_DELETE.0 as u32);
+                assert!(!ui.is_cut() && first.exists());
+                key(VK_DELETE.0 as u32);
+                assert_eq!(ui.kept(), k);
+                go((k[0].1 / len) as f32 - 0.05);
+                ui.act(Act::Play);
+                let t = Instant::now();
+                let mut inside = 0;
+                while ui.player.as_ref().unwrap().pos() < k[1].0 + 0.3 && t.elapsed().as_secs() < 15 {
+                    pump(10);
+                    let p = ui.player.as_ref().unwrap();
+                    inside += (!p.seeking() && p.pos() > k[0].1 + 0.1 && p.pos() < k[1].0 - 0.1) as u32;
+                }
+                println!("over the gap after {} ms, {inside} times inside of it", t.elapsed().as_millis());
+                assert!(t.elapsed().as_secs_f64() < 5.0 && inside < 5, "playback does not jump");
+                ui.act(Act::Play);
+                ui.act(Act::SaveCut(false));
+                let t = Instant::now();
+                while std::ptr::read_volatile(&(*UI).saving) && t.elapsed().as_secs() < 30 {
+                    pump(10);
+                }
+                let new = ui.view.clip.clone().unwrap();
+                assert!(new != first && ui.clips.len() == n + 1, "not saved: {:?}", ui.note.as_ref().map(|n| &n.0));
+                let is = media::seconds(&new).unwrap();
+                println!("two pieces saved after {} ms: {is:.2} s of {len:.2} s", t.elapsed().as_millis());
+                assert!((is - pieces::length(&k)).abs() < 0.1 && !ui.pieces.is_split());
+                // Back to the first clip, without the new one.
+                ui.act(Act::Edit(first.clone()));
+                std::fs::remove_file(&new).unwrap();
+                ui.refresh();
+                let t = Instant::now();
+                while (ui.player.as_ref().map_or(true, |p| p.frame.is_none()) || ui.wave.len() != 240 || ui.cut.1 == 0.0) && t.elapsed().as_secs() < 15 {
+                    pump(50);
+                    ui.paint();
+                }
+                settle();
+                assert_eq!(ui.clips.len(), n);
+            }
             let t = place(|a| *a == Act::Seek);
             for (a, k) in [(Act::TrimA, 0.4), (Act::TrimB, 0.7)] {
                 let q = place(|x| *x == a);

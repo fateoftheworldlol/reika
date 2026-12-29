@@ -391,6 +391,21 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
+    /// Needs the internet: an old version finds the newest release of our own place and takes it. Run it after each release.
+    #[test]
+    #[ignore]
+    fn takes_the_release() {
+        let place = PLACE.unwrap();
+        let v = newer(&unsafe { get(&format!("{place}/latest"), None) }.unwrap().0, "0.0.1").expect("no release");
+        let d = std::env::temp_dir().join(format!("reika-release-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = ["reika.exe", "reika-update.exe", "reika-before-update.exe"].map(|n| d.join(n));
+        std::fs::write(&f[0], "before").unwrap();
+        assert!(install_from(place, f.clone(), &v, &|_| {}), "{v} does not install");
+        println!("took {v}, {} bytes", std::fs::metadata(&f[0]).unwrap().len());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     /// Needs the internet.
     #[test]
     #[ignore]
